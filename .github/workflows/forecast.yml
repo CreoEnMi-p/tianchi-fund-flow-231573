@@ -21,13 +21,17 @@ jobs:
       - run: python src/forecast.py
       - name: Validate official submission format
         run: python src/check_submission.py outputs/submission.csv
-      - name: Guard unchanged public-mirror baseline predictions
-        run: echo "28a3cf378b2d2d5c2835f907a544e1111e63a221f0f70242ebd4aa671d85d8e9  outputs/submission.csv" | sha256sum -c -
+      - name: Guard original frozen baseline predictions (Exp-02)
+        run: echo "28a3cf378b2d2d5c2835f907a544e1111e63a221f0f70242ebd4aa671d85d8e9  outputs/baseline_submission.csv" | sha256sum -c -
       - uses: actions/upload-artifact@v4
         with:
           name: forecast-201409
           path: |
             outputs/submission.csv
+            outputs/baseline_submission.csv
+            outputs/calendar_diagnostics.csv
+            outputs/calendar_summary.json
+            outputs/calendar_september.csv
             outputs/validation.csv
             outputs/diagnostics.csv
             outputs/diagnostic_summary.json
