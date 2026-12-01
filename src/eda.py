@@ -26,7 +26,7 @@ def historical(daily):
 
 
 def no_trend_calendar(daily, start, name, params):
-    """Keep the fitted weekday/month factors AND 28-day level; remove only ratio extrapolation.
+    """Keep each fitted level/seasonal factor; remove only ratio extrapolation.
 
     Uses the original simple() output divided by its exact extrapolation factor.
     The same historical predictor is passed to the frozen holiday correction so
@@ -164,7 +164,7 @@ def errors_section(daily,best):
         residual_dates='、'.join(f'{date:%m-%d}' for j,date in enumerate(dates) if shifted_bad[j])
         examples.append(f'{start[5:7]}月原始超阈值赎回日期（括号内为有符号误差）：{bad_dates}。'
                         f'后验均值平移后所有超阈值日期：{residual_dates}。')
-    folds=['| 折 | Exp-03 原版 | 固定28日水位、关闭外推 | momentum=0(水位换窗) | 外推贡献 原-无外推 | 水位窗口贡献 无外推-全置零 | >30%并集 原/无外推/全置零 |',
+    folds=['| 折 | Exp-03 原版 | 水位保持不变、关闭外推 | momentum=0(水位换窗) | 外推贡献 原-无外推 | 水位窗口贡献 无外推-全置零 | >30%并集 原/无外推/全置零 |',
            '|---|---:|---:|---:|---:|---:|---:|']
     for i,start in enumerate(FOLDS):
         folds.append(f'| {start[:7]} | {total[i]:.2f} | {level_total[i]:.2f} | {zero_total[i]:.2f} | '
@@ -421,8 +421,9 @@ def generate(daily,source,daily_output=None):
         '5–8月逐日签名相对误差、去整折水位后的结构残差及>30%标记，'
         '可复现地导出到 outputs/eda_daily.csv（120行，无9月真值）。','',
         '三组对照保持同一Exp-03选模、融合系数、相同四折：原版；'
-        '固定原近28日level和weekday/月内形状，**仅剥离ratio**((momentum−0.5)×0.55)趋势外推乘子**；'
-        '以及momentum=0使level变成112日衰减中心。'
+        '固定各子模型的原有level（主模型是近28日均值）、weekday/月内形状，'
+        '**仅剥离趋势外推乘子** ratio 的 (momentum−0.5)×0.55 次幂；'
+        '以及将所有weekly子模型的momentum设为0、令水位回到各自窗口的衰减中心。'
         '假期参考预测也采用对应消融，避免校准口径不一致。各项代理分差可相加，但不应混称趋势贡献：','',
         *ablation,'',
         f'四折加权纯外推项净贡献 **{mainproxy-without_trend:+.2f} proxy**；'
