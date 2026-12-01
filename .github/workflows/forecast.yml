@@ -48,6 +48,7 @@ jobs:
           path: |
             outputs/submission.csv
             outputs/eda_report.md
+            outputs/eda_daily.csv
             outputs/baseline_submission.csv
             outputs/calendar_diagnostics.csv
             outputs/calendar_summary.json
