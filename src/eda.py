@@ -236,6 +236,19 @@ def cross_month_r2(y,groups,months):
     return 1-float(((y-fitted)**2).sum()/np.maximum((y*y).sum(),1e-12))
 
 
+def chronological_shape_r2(y,groups,months,first='2014-05'):
+    """Train each 2014-05..08 month using *earlier months*, still hindsight centered."""
+    sample=months>=first
+    fitted=np.zeros_like(y)
+    for month in np.unique(months[sample]):
+        held=months==month
+        for cat in np.unique(groups[held]):
+            train=(months<month)&(groups==cat)
+            n=train.sum()
+            fitted[held&(groups==cat)]=y[train].mean()*n/(n+8) if n else 0
+    return 1-float(((y[sample]-fitted[sample])**2).sum()/max((y[sample]**2).sum(),1e-12))
+
+
 def calendar_section(daily):
     dates=daily.index
     months=dates.to_period('M').astype(str).to_numpy()
@@ -244,10 +257,14 @@ def calendar_section(daily):
     rows=['| 目标 | weekday η² | day-of-month η² | weekday 跨月R² | day-of-month 跨月R² | 月初≤3 / 10 / 15 / 20 / 月末≥28 残差中位数 |',
           '|---|---:|---:|---:|---:|---|']
     stability=[]
+    forward=[]
     for k,target in enumerate(TARGETS):
         log=np.log(np.maximum(daily.iloc[:,k].to_numpy(),1))
         y=log-pd.Series(log).groupby(months).transform('mean').to_numpy()
         effects=[pct(np.expm1(np.median(y[mask]))) for mask in (d<=3,d==10,d==15,d==20,d>=28)]
+        forward.append(f'{target} 2014-05～08逐月仅用过去月份训练：'
+                       f'weekday R²={chronological_shape_r2(y,w,months):+.3f}，'
+                       f'day-of-month R²={chronological_shape_r2(y,d,months):+.3f}')
         rows.append(f'| {target} | {eta2(y,w):.1%} | {eta2(y,d):.1%} | '
                     f'{cross_month_r2(y,w,months):+.3f} | {cross_month_r2(y,d,months):+.3f} | '
                     f'{" / ".join(effects)} |')
@@ -262,7 +279,7 @@ def calendar_section(daily):
                         signs.append(np.sign(y[select].mean())==np.sign(overall[v]))
                 frac.append(np.mean(signs))
             stability.append(f'{target} {label}类别的跨月效应符号一致率中位数：{np.median(frac):.0%}。')
-    return rows,stability
+    return rows,stability,forward
 
 
 def pulse_section(daily):
@@ -334,11 +351,35 @@ def interaction_section(daily):
     peak=max(z,key=lambda k:abs(z[k]))
     flow=(values[:,0]-values[:,1]).sum()/1e8
     vol=np.std(np.diff(log,axis=0)[-28:],axis=0)
+    # Diagnostic sensitivity: post-April 2014 near-stable period excludes
+    # 2013 National Day, 2014 Spring Festival and all within-period breaks.
+    flags=calendar_flags(daily.index)
+    valid=((daily.index>=pd.Timestamp('2014-04-01')) &
+           ~(flags['is_holiday_break']|flags['is_makeup_workday']).to_numpy())
+    clean_r=log.copy()
+    for k in range(2):
+        for month in np.unique(months[valid]):
+            inside=valid&(months==month)
+            clean_r[inside,k]-=log[inside,k].mean()
+        for day in np.unique(weekday[valid]):
+            inside=valid&(weekday==day)
+            clean_r[inside,k]-=clean_r[inside,k].mean()
+
+    def clean_lag(k):
+        source=np.arange(max(0,-k),min(len(log),len(log)-k))
+        dest=source+k
+        both=valid[source]&valid[dest]
+        return corr(clean_r[source[both],0],clean_r[dest[both],1]),int(both.sum())
+    stable={k:clean_lag(k) for k in (-2,-1,0,1,2)}
     return [
         f'原始同日 log 相关 **{corr(log[:,0],log[:,1]):+.3f}**；去月水位、星期后同日相关 **{z[0]:+.3f}**。',
         '滞后系数（lag +k 代表申购当天与 k 天后赎回）：'+
         '；'.join(f'{k:+d}：{z[k]:+.3f}' for k in (-7,-2,-1,0,1,2,7))+'。',
         f'-7～+7 天绝对相关最大在 lag {peak:+d}（r={z[peak]:+.3f}），属于探索性筛选，非因果证明。',
+        '稳态候选窗口2014-04～08，剔除全部假期/调休且**一对日期均合格**、'
+        '在有效样本内重新去月水位+星期后的滞后相关：'+
+        '；'.join(f'lag {k:+d}: r={stable[k][0]:+.3f} (n={stable[k][1]})' for k in (-2,-1,0,1,2))+'。'
+        '该窗口本身不含2013国庆和2014春节，减少长假同步波动混杂，但不是因果或可部署预测增益。',
         f'全历史累计净流入 **{flow:+.1f} 亿元**；最近28天日 log 变动标准差（申购 / 赎回）'
         f' **{vol[0]:.3f} / {vol[1]:.3f}**。'
     ]
@@ -355,7 +396,7 @@ def generate(daily,source,daily_output=None):
         detail_path.parent.mkdir(parents=True,exist_ok=True)
         daily_errors.to_csv(detail_path,index=False)
     months,breakinfo=monthly_section(daily)
-    calendar,stability=calendar_section(daily)
+    calendar,stability,forward=calendar_section(daily)
     pulses,pulsesums=pulse_section(daily)
     holidays=holiday_section(daily)
     interaction=interaction_section(daily)
@@ -398,8 +439,12 @@ def generate(daily,source,daily_output=None):
         '每月对log(金额)去除本月平均log水平。η²衡量单一分类因子解释的方差比例，'
         '星期与日期的η²不是互斥分解、不能相加。跨月R²采用leave-one-month-out，'
         '只用其他月份的类别均值并按 n/(n+8) 收缩来解释留出月份的去月水位残差，'
-        'R²≤0说明跨月效果不如零预测。','',
-        *calendar,'',*stability,'',
+        'R²≤0说明跨月效果不如零预测。这是**后验形状稳定性R²**：'
+        '留出月本身的真实log均值被用于中心化，且常规LOMO训练集可能包含更晚月份，'
+        '因此绝非按折前可得信息进行的部署预测R²。','',
+        *calendar,'',*stability,'',*forward,'',
+        '即便严格只用更早的月份估计类别形状，以上近期R²仍用到了留出月真实均值。'
+        '月内日期信号尤其不稳，Exp-05中只能作为受限待验证假设。','',
         '节前/节后1–3天实际偏离（比较同月同星期的非假日/非调休日中位数，'
         '假期之间不可简单合并，样本少且存在混杂）：','',
         *holidays,'',
@@ -414,7 +459,8 @@ def generate(daily,source,daily_output=None):
         '1. **水位与日内形状解耦**：比较稳健近28/56日水位、分目标漂移和独立星期形状；'
         '优先看逐折有符号偏差及>30%日期是否同时改善。',
         '2. **赎回独立时变状态**：检验赎回侧净流入/滞后残差信号能否跨折改善，'
-        '必须保持验证切分与零分日保护，相关不代表可预测性。',
+        '必须保持验证切分与零分日保护。30天一次性预测时，无法获得目标月每日真实申购额，'
+        '因此lag 0/+1/+2的申购真值不能直接用作预测期赎回特征；只能尝试截至折起点可见的历史状态。',
         '3. **只激活可跨月稳定的月内/调休日因子**：对月初、10/15/20日、月末先跨月检验；'
         '节日标记只来自折起点之前已公开日历。','',
         '复现：python src/eda.py --output docs/EDA_REPORT.md 。'
