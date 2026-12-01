@@ -149,3 +149,9 @@
 - `python src/forecast.py` 一次运行生成 `outputs/submission.csv`（独立选模，30×3 无表头整数 CSV）及 `outputs/exp03_submission.csv`（同内容）、`exp03_summary.json`（含逐目标 weighted proxy/MAPE、各折 max error / >30% 统计、候选/选择记录）、`exp03_diagnostics.csv`（120 行逐日相对误差）。
 - `outputs/calendar_submission.csv` 为原 Exp-02 预测，SHA-256 与 PR #6 相同；`outputs/baseline_submission.csv` 为原 B0 预测，SHA-256 与 PR #5 相同。两者均在 CI 做回归守卫，原 `calendar_summary.json` / `diagnostic_summary.json` 和 `validation.csv` 保持对照口径。
 - CI 测试覆盖两目标独立融合、四折安全门槛、未来标签不参与预测、原提交格式，以及原模型与日历模型预测 SHA-256 不变。数据源仍是 `zhouben3/yuebao-forecast/new/date_label.csv` **公开聚合镜像**，非经验证的官方用户明细；cv_proxy 不是天池官方得分，不自动上传提交。
+
+## Exp-03 线上首测基准（Issue #8 提供的 Owner 反馈）
+
+- **天池线上首测：113 分**（以 Owner 在 Issue #8 记录为准；官方得分的逐日映射未知，未通过本仓库独立抓取排行榜复核）。
+- 同一 Exp-03 候选在公开日聚合镜像上的四折 **cv_proxy=134.3342**、加权 **MAPE=19.6169%**。两种分数不是同一指标，不能将差额简单解读为 21.33 分的超拟合或线下→线上损失。
+- 后续 Exp-04 的历史 EDA 和 Exp-05 假设均应标明数据口径，保持对 2014-09 真值零访问。分析报告见 [EDA_REPORT.md](EDA_REPORT.md)。
