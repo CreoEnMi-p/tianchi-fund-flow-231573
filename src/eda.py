@@ -63,7 +63,21 @@ def errors_section(daily,best):
     target0,total0,bad0=score(ablation,actual)
     details=['| 月份 / 目标 | mean(预测-真实),亿元 | 有符号相对误差均值 / 中位数 | 水位偏差占MSE | 结构RMSE,亿元 | >30% 原→去偏上界 | 动量原版-置零 proxy |',
              '|---|---:|---:|---:|---:|---:|---:|']
+    daily_rows=[]
     for i,start in enumerate(FOLDS):
+        bias_vector=(pred[i]-actual[i]).mean(axis=0)
+        for d,date in enumerate(pd.date_range(start,periods=30)):
+            err=pred[i,d]-actual[i,d]
+            signed=err/np.maximum(actual[i,d],1)
+            daily_rows.append({
+                'fold':start,'report_date':date.strftime('%Y%m%d'),
+                'purchase_signed_relative_error':float(signed[0]),
+                'redeem_signed_relative_error':float(signed[1]),
+                'purchase_structural_error_cents':float(err[0]-bias_vector[0]),
+                'redeem_structural_error_cents':float(err[1]-bias_vector[1]),
+                'purchase_over30':bool(abs(signed[0])>.3),
+                'redeem_over30':bool(abs(signed[1])>.3)
+            })
         for k,t in enumerate(TARGETS):
             y=actual[i,:,k]
             e=pred[i,:,k]-y
@@ -100,7 +114,7 @@ def errors_section(daily,best):
                  '据此：6月赎回兼有水位低估与高频形状误差；'
                  '7月赎回偏向持续性高估，6月高水位的外推是可检验的机制假说，'
                  '并非仅靠时间相邻就已证明原因。')
-    return details,folds,float(WEIGHTS@total),float(WEIGHTS@total0),report,explanation
+    return details,folds,float(WEIGHTS@total),float(WEIGHTS@total0),report,explanation,pd.DataFrame(daily_rows)
 
 
 def monthly_section(daily):
@@ -276,12 +290,16 @@ def interaction_section(daily):
     ]
 
 
-def generate(daily,source):
+def generate(daily,source,daily_output=None):
     daily=historical(daily)
     assert daily.index.min()==pd.Timestamp('2013-07-01')
     assert daily.index.max()==pd.Timestamp('2014-08-31')
     best=backtest(daily).iloc[0]
-    errors,ablation,mainproxy,zero,report,explanation=errors_section(daily,best)
+    errors,ablation,mainproxy,zero,report,explanation,daily_errors=errors_section(daily,best)
+    if daily_output is not None:
+        detail_path=Path(daily_output)
+        detail_path.parent.mkdir(parents=True,exist_ok=True)
+        daily_errors.to_csv(detail_path,index=False)
     months,breakinfo=monthly_section(daily)
     calendar,stability=calendar_section(daily)
     pulses,pulsesums=pulse_section(daily)
@@ -302,6 +320,8 @@ def generate(daily,source):
         '结构RMSE=std(预测−真实)。去偏上界使用本折所有真实标签求偏差后修正预测，'
         '只能用于诊断，绝不可用于模型训练、实际预测或宣称真实提分。','',
         *errors,'',explanation,'',
+        '5–8月逐日签名相对误差、去整折水位后的结构残差及>30%标记，'
+        '可复现地导出到 outputs/eda_daily.csv（120行，无9月真值）。','',
         '下表在不改Exp-03模型结构、目标融合比例或节假日后处理前提下，'
         '仅将所有weekly子模型的momentum设为0，对比原预测；不重新选模：','',
         *ablation,'',
@@ -347,10 +367,11 @@ def main():
     p=argparse.ArgumentParser()
     p.add_argument('--data',default=None,help='Optional official user_balance_table.csv; absent uses public mirror')
     p.add_argument('--output',default='docs/EDA_REPORT.md')
+    p.add_argument('--daily-output',default='outputs/eda_daily.csv')
     a=p.parse_args()
     data=load_daily(a.data)
     source='本地提供的用户明细或聚合数据（需要核对具体来源）' if a.data else '公开日聚合镜像 zhouben3/yuebao-forecast/new/date_label.csv'
-    output=generate(data,source)
+    output=generate(data,source,daily_output=a.daily_output)
     target=Path(a.output)
     target.parent.mkdir(parents=True,exist_ok=True)
     target.write_text(output,encoding='utf-8')
