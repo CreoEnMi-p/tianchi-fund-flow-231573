@@ -1,0 +1,197 @@
+"""Tianchi 231573: leak-free 30-day daily total forecasts and walk-forward validation."""
+from __future__ import annotations
+import argparse
+import json
+from pathlib import Path
+from urllib.request import urlopen
+
+import numpy as np
+import pandas as pd
+
+COLS = ['total_purchase_amt', 'total_redeem_amt']
+MIRROR_URL = 'https://raw.githubusercontent.com/zhouben3/yuebao-forecast/master/new/date_label.csv'
+FOLDS = ['2014-05-01', '2014-06-01', '2014-07-01', '2014-08-01']
+
+
+def load_daily(path=None):
+    if path:
+        df = pd.read_csv(path, dtype={'report_date': str})
+        # Either official user-level data or an independently aggregated daily table.
+        if 'user_id' in df.columns:
+            df = df.groupby('report_date', as_index=False)[COLS].sum()
+    else:
+        with urlopen(MIRROR_URL, timeout=40) as response:
+            df = pd.read_csv(response, dtype={'report_date': str})
+    df['date'] = pd.to_datetime(df['report_date'].str.zfill(8), format='%Y%m%d')
+    daily = df.groupby('date', sort=True)[COLS].sum().astype(float)
+    daily = daily.loc[:'2014-08-31']
+    expected = pd.date_range(daily.index.min(), '2014-08-31')
+    if not daily.index.equals(expected):
+        raise ValueError('Missing/duplicate/extra days in daily totals')
+    if not np.isfinite(daily.to_numpy()).all() or (daily.to_numpy() < 0).any():
+        raise ValueError('Invalid nonnegative amounts')
+    # Publicly corroborated August 31 total for the original Tianchi dataset.
+    if list(daily.loc['2014-08-31'].astype(int)) != [275090213, 292943033]:
+        raise ValueError('Historical input did not match the known 2014-08-31 totals')
+    return daily
+
+
+def weeks(dates):
+    return np.asarray(dates.dayofweek)
+
+
+def simple(history, future, window=56, weekday_shrink=3, momentum=.0, calendar=.0):
+    """Exponentially decayed, shrunken weekday calendar plus conservative level trend."""
+    hist = history.tail(window)
+    y = hist.to_numpy()
+    dow = weeks(hist.index)
+    decay = np.exp(np.linspace(-1.4, 0, len(hist)))
+    center = np.average(y, axis=0, weights=decay)
+    d28 = history.tail(28).mean().to_numpy()
+    p28 = history.iloc[-56:-28].mean().to_numpy()
+    level = (1 - momentum) * center + momentum * d28
+    ratio = np.clip(d28 / np.maximum(p28, 1), .85, 1.15)
+    if momentum > .5:
+        level *= ratio ** ((momentum - .5) * .55)
+    factors = np.empty((7, 2))
+    for k in range(7):
+        mask = dow == k
+        vals = y[mask]
+        ww = decay[mask]
+        # Smooth each weekday toward the global weighted level.
+        factors[k] = (np.sum(vals * ww[:, None], axis=0) + weekday_shrink * center) / (sum(ww) + weekday_shrink) / center
+    factors /= np.mean(factors, axis=0)
+    monthend = ((hist.index.day <= 3) | (hist.index.day >= 28)).astype(float)
+    factors_days = factors[dow]
+    normalized = y / np.maximum(factors_days, .01)
+    a = np.mean(normalized[monthend > 0], axis=0)
+    b = np.mean(normalized[monthend == 0], axis=0)
+    cal_ratio = np.clip(a / np.maximum(b, 1), .85, 1.15)
+    flags = ((future.day <= 3) | (future.day >= 28)).astype(float)[:, None]
+    calendar_adj = np.where(flags > 0, cal_ratio[None, :] ** calendar, cal_ratio[None, :] ** (-calendar * 0.3))
+    return np.maximum(level[None, :] * factors[weeks(future)] * calendar_adj, 0)
+
+
+def xdesign(dates, origin, trend=True):
+    t = np.asarray((dates - origin).days, float) / 30
+    dow = weeks(dates)
+    arr = [np.ones(len(dates))]
+    arr.extend([(dow == k).astype(float) for k in range(1, 7)])
+    dom = np.asarray(dates.day)
+    arr.extend([(dom <= 3).astype(float), (dom >= 28).astype(float), ((dom >= 14) & (dom <= 16)).astype(float)])
+    if trend:
+        arr.append(t)
+    return np.column_stack(arr)
+
+
+def regression(history, future, window=90, alpha=12, slope=0.3):
+    hist = history.tail(window)
+    origin = hist.index.max()
+    x = xdesign(hist.index, origin)
+    xf = xdesign(future, origin)
+    w = np.exp(np.linspace(-1.6, 0, len(hist)))
+    reg = np.diag([0] + [alpha] * 9 + [2 * alpha])
+    out = np.zeros((len(future), 2))
+    for k in range(2):
+        y = np.log(np.maximum(hist.iloc[:, k].to_numpy(), 1))
+        coefs = np.linalg.solve(x.T @ (w[:, None] * x) + reg + 1e-8 * np.eye(x.shape[1]), x.T @ (w * y))
+        coefs[-1] *= slope
+        out[:, k] = np.exp(xf @ coefs)
+    return out
+
+
+def model(daily, start, name, **args):
+    start = pd.Timestamp(start)
+    h = daily.loc[daily.index < start]
+    future = pd.date_range(start, periods=30)
+    if name == 'weekly':
+        return simple(h, future, **args)
+    if name == 'ridge':
+        return regression(h, future, **args)
+    if name == 'blend':
+        k = args['weight']
+        a = simple(h, future, window=args['window'], weekday_shrink=args['shrink'], momentum=args['momentum'], calendar=.4)
+        b = regression(h, future, window=args['ridge_window'], alpha=args['alpha'], slope=args['slope'])
+        return k * a + (1-k) * b
+    raise ValueError(name)
+
+
+def metrics(y, pred):
+    relative = np.abs(pred-y) / np.maximum(y, 1)
+    # Exact Tianchi error-to-points function is undisclosed. This is only a monotonic proxy.
+    clipped = np.minimum(relative, .30)
+    proxy = np.mean((1-clipped/.30) * 10, axis=0) @ np.array([.45, .55]) * 30
+    mape = np.mean(relative, axis=0) @ np.array([.45, .55])
+    within = np.mean(relative < .30, axis=0) @ np.array([.45, .55])
+    return float(proxy), float(mape), float(within)
+
+
+def candidates():
+    configs = []
+    for window in [42, 56, 84, 112]:
+        for sh in [1.5, 4, 8]:
+            for mom in [0, .5, 1]:
+                configs.append(('weekly', {'window': window, 'weekday_shrink': sh, 'momentum': mom, 'calendar': .4}))
+    for window in [60, 90, 120]:
+        for alpha in [2, 12, 40]:
+            for slope in [0, .5, 1]:
+                configs.append(('ridge', {'window': window, 'alpha': alpha, 'slope': slope}))
+    for weight in [.25, .5, .75]:
+        for window in [56, 84]:
+            configs.append(('blend', {'weight': weight, 'window': window, 'shrink': 4, 'momentum': .5, 'ridge_window': 90, 'alpha': 12, 'slope': .5}))
+    return configs
+
+
+def backtest(daily):
+    result=[]
+    for name, args in candidates():
+        folds=[]
+        for s in FOLDS:
+            future = pd.date_range(s, periods=30)
+            if len(daily.loc[daily.index < s]) < 70 or not future.isin(daily.index).all():
+                continue
+            pred = model(daily, s, name, **args)
+            proxy, mape, within = metrics(daily.loc[future].to_numpy(), pred)
+            folds.append((proxy, mape, within))
+        if len(folds) != 4:
+            continue
+        a = np.array(folds)
+        # Later months better match September's level, but all folds must pass.
+        weights=np.array([.15, .20, .30, .35])
+        result.append({'name':name, 'params':json.dumps(args,sort_keys=True), 'cv_proxy':round(float(weights@a[:,0]),4),
+                       'cv_mape':round(float(weights@a[:,1]),6), 'cv_within30':round(float(weights@a[:,2]),5),
+                       **{f'{FOLDS[i]}_proxy': round(float(a[i,0]),2) for i in range(4)}})
+    return pd.DataFrame(result).sort_values(['cv_proxy','cv_mape'], ascending=[False,True]).reset_index(drop=True)
+
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument('--data', default=None, help='Local original CSV or aggregate CSV. Omit to use public aggregate mirror.')
+    p.add_argument('--output', default='outputs/submission.csv')
+    p.add_argument('--validation', default='outputs/validation.csv')
+    opts = p.parse_args()
+    daily=load_daily(opts.data)
+    results=backtest(daily)
+    if results.empty:
+        raise RuntimeError('No valid evaluation folds')
+    best=results.iloc[0]
+    pred=model(daily,'2014-09-01',best['name'],**json.loads(best['params']))
+    forecast=pd.DataFrame({'report_date':pd.date_range('2014-09-01', periods=30).strftime('%Y%m%d'),
+                           'purchase':np.rint(pred[:,0]).astype('int64'), 'redeem':np.rint(pred[:,1]).astype('int64')})
+    assert (forecast[['purchase','redeem']]>=0).all().all() and len(forecast)==30
+    assert forecast.report_date.iloc[[0,-1]].to_list()==['20140901','20140930']
+    Path(opts.output).parent.mkdir(parents=True,exist_ok=True)
+    Path(opts.validation).parent.mkdir(parents=True,exist_ok=True)
+    # Official sample has *no header*, exactly three comma-separated integer columns.
+    forecast.to_csv(opts.output,header=False,index=False)
+    results.to_csv(opts.validation,index=False)
+    print('History',len(daily),'days',daily.index[0],daily.index[-1])
+    print('Top candidates (proxy score, not official Tianchi score):')
+    print(results.head(12).to_string(index=False))
+    print('Chosen:',best['name'],best['params'])
+    print('Prediction preview:')
+    print(forecast.to_string(index=False))
+    print('Wrote',opts.output, 'and',opts.validation)
+
+if __name__ == '__main__':
+    main()
