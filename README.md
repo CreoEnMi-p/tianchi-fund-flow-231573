@@ -13,7 +13,7 @@ python src/forecast.py --data data/user_balance_table.csv
 python src/forecast.py
 ```
 
-The CI workflow runs the same model, performs 4 historical **30-day walk-forward folds** (May through August 2014), tunes simple weekday and regularized ridge forecasts, writes `outputs/validation.csv`, and produces `outputs/submission.csv` as a downloadable workflow artifact.
+The CI workflow performs 4 historical **30-day walk-forward folds** (May through August 2014), selects the original weekday/ridge candidate on an unchanged `cv_proxy` grid, then applies a pre-published **2013–2014 mainland China holiday/make-up workday correction** to that frozen winner. It writes `outputs/validation.csv` (unchanged baseline selection), `outputs/baseline_submission.csv` (original forecast, SHA-256 guarded), and `outputs/submission.csv` (holiday-adjusted submission candidate). Baseline and adjusted per-fold diagnostics are saved separately (`diagnostic_summary.json`, `calendar_summary.json`, and corresponding daily CSVs). `outputs/calendar_september.csv` shows known holiday flags, baseline forecasts and corrected forecasts; pre/post-holiday flags are **audit only**, not tuned multipliers. See `docs/EXPERIMENTS.md` Exp-02 for exact comparison and limitations.
 
 **Scoring:** The official contest sums 30 per-day scores for each target, weighting purchase 45%, redemption 55%. The daily score maps relative error monotonically and becomes zero past 30% relative error, but the exact map is undisclosed. The cross-validation `cv_proxy` uses a capped linear stand-in **and must never be represented as official leaderboard points**. The September test labels are never used.
 
