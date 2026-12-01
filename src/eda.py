@@ -90,7 +90,12 @@ def errors_section(daily,best):
         return (f'{FOLDS[i][5:7]}月赎回均值有符号偏差 {bias/1e8:+.2f}亿元，'
                 f'水位偏差解释 {share:.0%} 的平方误差，>30% 为 {old}/30，'
                 f'用整折真值做非部署的去偏上界后为 {oracle}/30')
-    explanation=(explain(1)+'；'+explain(2)+'。'
+    june_redeem=actual[1,:,1]
+    june_peak=int(np.argmax(june_redeem))
+    peak_info=(f'6月单日赎回峰值 {june_redeem[june_peak]/1e8:.2f}亿元'
+               f'（{pd.date_range(FOLDS[1],periods=30)[june_peak]:%Y-%m-%d}），'
+               f'为该月日均的 {june_redeem[june_peak]/june_redeem.mean():.2f} 倍。')
+    explanation=(explain(1)+'；'+explain(2)+'。'+peak_info
                  f'7月全目标动量消融差值 {total[2]-total0[2]:+.2f} proxy。'
                  '据此：6月赎回兼有水位低估与高频形状误差；'
                  '7月赎回偏向持续性高估，6月高水位的外推是可检验的机制假说，'
@@ -181,12 +186,15 @@ def calendar_section(daily):
 
 
 def pulse_section(daily):
-    rows=['| 目标 | 历史日期 | 对邻近同星期中位数倍率 | 对近28日均值的相对影响 |',
-          '|---|---|---:|---:|']
+    flags=calendar_flags(daily.index)
+    schedule=(flags['is_holiday_break'] | flags['is_makeup_workday']).to_numpy()
+    rows=['| 目标 | 方向 | 历史日期 | 对邻近同星期中位数倍率 | 对近28日均值的相对影响 |',
+          '|---|---|---|---:|---:|']
     summary=[]
     for k,target in enumerate(TARGETS):
         y=daily.iloc[:,k].to_numpy()
         out=[]
+        # A complete 28-day lookback avoids artificial 5-day "mean impacts" at the left edge.
         for i in range(28,len(y)):
             neighbors=[y[j] for j in range(max(0,i-28),min(len(y),i+29))
                        if j!=i and abs(j-i)%7==0]
@@ -195,12 +203,18 @@ def pulse_section(daily):
             reference=np.median(neighbors)
             ratio=y[i]/max(reference,1)
             if ratio>=1.8 or ratio<=1/1.8:
-                impact=(y[i]-reference)/max(np.sum(y[max(0,i-27):i+1]),1)
+                impact=(y[i]-reference)/max(np.sum(y[i-27:i+1]),1)
                 out.append((abs(np.log(ratio)),i,ratio,impact))
-        out.sort(reverse=True)
-        summary.append(f'{target}异常脉冲 {len(out)} 天（阈值 1.8 倍或其倒数）。')
-        for _,i,ratio,impact in out[:6]:
-            rows.append(f'| {target} | {daily.index[i]:%Y-%m-%d} | {ratio:.2f}× | {pct(impact)} |')
+        high=sorted((z for z in out if z[2]>=1.8),reverse=True)
+        low=sorted((z for z in out if z[2]<=1/1.8),reverse=True)
+        overlap=sum(bool(schedule[i]) for _,i,_,_ in out)
+        summary.append(f'{target}异常脉冲 {len(out)} 天（高{len(high)}、低{len(low)}），'
+                       f'其中 {overlap} 天和已知假期或调休日重合；'
+                       '这类天数不宜未经区分直接当作独立业务异常。')
+        for direction,group in (('高峰',high[:3]),('低谷',low[:3])):
+            for _,i,ratio,impact in group:
+                rows.append(f'| {target} | {direction} | {daily.index[i]:%Y-%m-%d} | '
+                            f'{ratio:.2f}× | {pct(impact)} |')
     return rows,summary
 
 
