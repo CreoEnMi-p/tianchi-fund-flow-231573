@@ -126,6 +126,99 @@ def metrics(y, pred):
     return float(proxy), float(mape), float(within)
 
 
+
+def baseline_diagnostics(daily, best):
+    """Inspect the selected baseline on the existing four 30-day folds only."""
+    weights = np.array([.15, .20, .30, .35])
+    params = json.loads(best['params'])
+    rows, folds = [], []
+
+    for start, weight in zip(FOLDS, weights):
+        future = pd.date_range(start, periods=30)
+        actual = daily.loc[future].to_numpy()
+        pred = model(daily, start, best['name'], **params)
+        relative = np.abs(pred - actual) / np.maximum(actual, 1)
+        target_proxy = np.mean((1 - np.minimum(relative, .30) / .30) * 10, axis=0) * 30
+        target_mape = np.mean(relative, axis=0)
+        over = relative > .30  # Requested diagnostics use >30%, not >=30%.
+        high_dates = []
+
+        for i, day in enumerate(future):
+            date = day.strftime('%Y%m%d')
+            rows.append({
+                'fold': start, 'report_date': date,
+                'purchase_relative_error': float(relative[i, 0]),
+                'redeem_relative_error': float(relative[i, 1]),
+                'purchase_over30': bool(over[i, 0]),
+                'redeem_over30': bool(over[i, 1]),
+            })
+            if over[i].any():
+                high_dates.append({
+                    'date': date,
+                    'purchase_relative_error': float(relative[i, 0]) if over[i, 0] else None,
+                    'redeem_relative_error': float(relative[i, 1]) if over[i, 1] else None,
+                })
+
+        folds.append({
+            'start': start, 'weight': float(weight),
+            'purchase_proxy': float(target_proxy[0]), 'redeem_proxy': float(target_proxy[1]),
+            'purchase_mape': float(target_mape[0]), 'redeem_mape': float(target_mape[1]),
+            'max_purchase_relative_error': float(relative[:, 0].max()),
+            'max_redeem_relative_error': float(relative[:, 1].max()),
+            'max_daily_relative_error': float(relative.max()),
+            'purchase_over30_days': int(over[:, 0].sum()),
+            'redeem_over30_days': int(over[:, 1].sum()),
+            'either_over30_days': int(over.any(axis=1).sum()),
+            'over30_dates': high_dates,
+        })
+
+    def weighted(field):
+        return float(weights @ np.array([fold[field] for fold in folds]))
+
+    summary = {
+        'selected_model': best['name'], 'params': params,
+        'fold_weights': {start: float(w) for start, w in zip(FOLDS, weights)},
+        'threshold': .30,
+        'cv_proxy': .45 * weighted('purchase_proxy') + .55 * weighted('redeem_proxy'),
+        'cv_mape': .45 * weighted('purchase_mape') + .55 * weighted('redeem_mape'),
+        'purchase_cv_proxy': weighted('purchase_proxy'),
+        'redeem_cv_proxy': weighted('redeem_proxy'),
+        'purchase_cv_mape': weighted('purchase_mape'),
+        'redeem_cv_mape': weighted('redeem_mape'),
+        'max_purchase_relative_error': max(fold['max_purchase_relative_error'] for fold in folds),
+        'max_redeem_relative_error': max(fold['max_redeem_relative_error'] for fold in folds),
+        'max_daily_relative_error': max(fold['max_daily_relative_error'] for fold in folds),
+        'folds': folds,
+    }
+    # Detect accidental divergence from the selection/validation path.
+    if abs(summary['cv_proxy'] - float(best['cv_proxy'])) > .000051:
+        raise AssertionError('Diagnostic proxy does not match the original backtest')
+    return summary, pd.DataFrame(rows)
+
+
+def print_diagnostics(summary):
+    print('Selected baseline: full 4-fold diagnostics (proxy, NOT official Tianchi score):')
+    print('  weighted cv_proxy={:.4f}, cv_mape={:.6f}'.format(summary['cv_proxy'], summary['cv_mape']))
+    print('  purchase: cv_proxy={:.4f}, MAPE={:.6f}, max relative error={:.2%}'.format(
+        summary['purchase_cv_proxy'], summary['purchase_cv_mape'], summary['max_purchase_relative_error']))
+    print('  redeem:   cv_proxy={:.4f}, MAPE={:.6f}, max relative error={:.2%}'.format(
+        summary['redeem_cv_proxy'], summary['redeem_cv_mape'], summary['max_redeem_relative_error']))
+    print('  max daily relative error (either target)={:.2%}'.format(summary['max_daily_relative_error']))
+    for fold in summary['folds']:
+        print('  {}: purchase proxy={:.4f}, redeem proxy={:.4f}, purchase MAPE={:.4f}, redeem MAPE={:.4f}; '
+              '>30% days purchase={}, redeem={}, either={}; max daily error={:.2%}'.format(
+                  fold['start'], fold['purchase_proxy'], fold['redeem_proxy'],
+                  fold['purchase_mape'], fold['redeem_mape'], fold['purchase_over30_days'],
+                  fold['redeem_over30_days'], fold['either_over30_days'],
+                  fold['max_daily_relative_error']))
+        for bad in fold['over30_dates']:
+            parts = []
+            if bad['purchase_relative_error'] is not None:
+                parts.append('purchase={:.2%}'.format(bad['purchase_relative_error']))
+            if bad['redeem_relative_error'] is not None:
+                parts.append('redeem={:.2%}'.format(bad['redeem_relative_error']))
+            print('    >30% {}: {}'.format(bad['date'], ', '.join(parts)))
+
 def candidates():
     configs = []
     for window in [42, 56, 84, 112]:
@@ -169,6 +262,8 @@ def main():
     p.add_argument('--data', default=None, help='Local original CSV or aggregate CSV. Omit to use public aggregate mirror.')
     p.add_argument('--output', default='outputs/submission.csv')
     p.add_argument('--validation', default='outputs/validation.csv')
+    p.add_argument('--diagnostics', default='outputs/diagnostics.csv')
+    p.add_argument('--summary', default='outputs/diagnostic_summary.json')
     opts = p.parse_args()
     daily=load_daily(opts.data)
     results=backtest(daily)
@@ -185,13 +280,21 @@ def main():
     # Official sample has *no header*, exactly three comma-separated integer columns.
     forecast.to_csv(opts.output,header=False,index=False)
     results.to_csv(opts.validation,index=False)
+    summary, daily_diagnostics = baseline_diagnostics(daily, best)
+    summary['data_source'] = 'official/local supplied file' if opts.data else 'public aggregated mirror'
+    Path(opts.diagnostics).parent.mkdir(parents=True, exist_ok=True)
+    Path(opts.summary).parent.mkdir(parents=True, exist_ok=True)
+    daily_diagnostics.to_csv(opts.diagnostics, index=False)
+    with open(opts.summary, 'w', encoding='utf-8') as out:
+        json.dump(summary, out, ensure_ascii=False, indent=2)
     print('History',len(daily),'days',daily.index[0],daily.index[-1])
     print('Top candidates (proxy score, not official Tianchi score):')
     print(results.head(12).to_string(index=False))
     print('Chosen:',best['name'],best['params'])
+    print_diagnostics(summary)
     print('Prediction preview:')
     print(forecast.to_string(index=False))
-    print('Wrote',opts.output, 'and',opts.validation)
+    print('Wrote', opts.output, opts.validation, opts.diagnostics, 'and', opts.summary)
 
 if __name__ == '__main__':
     main()
