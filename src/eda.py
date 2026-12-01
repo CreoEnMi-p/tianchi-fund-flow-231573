@@ -79,7 +79,23 @@ def errors_section(daily,best):
     for i,start in enumerate(FOLDS):
         folds.append(f'| {start[:7]} | {total[i]:.2f} | {total0[i]:.2f} | {total[i]-total0[i]:+.2f} | '
                      f'{int(bad[i].any(axis=1).sum())}→{int(bad0[i].any(axis=1).sum())} |')
-    return details,folds,float(WEIGHTS@total),float(WEIGHTS@total0),report
+    def explain(i):
+        k=1  # redemption is the main contributor in June and July
+        y=actual[i,:,k]
+        err=pred[i,:,k]-y
+        bias=err.mean()
+        old=int(bad[i,:,k].sum())
+        oracle=int((np.abs(np.maximum(pred[i,:,k]-bias,0)-y)/np.maximum(y,1)>.3).sum())
+        share=30*bias*bias/max(np.sum(err*err),1)
+        return (f'{FOLDS[i][5:7]}月赎回均值有符号偏差 {bias/1e8:+.2f}亿元，'
+                f'水位偏差解释 {share:.0%} 的平方误差，>30% 为 {old}/30，'
+                f'用整折真值做非部署的去偏上界后为 {oracle}/30')
+    explanation=(explain(1)+'；'+explain(2)+'。'
+                 f'7月全目标动量消融差值 {total[2]-total0[2]:+.2f} proxy。'
+                 '据此：6月赎回兼有水位低估与高频形状误差；'
+                 '7月赎回偏向持续性高估，6月高水位的外推是可检验的机制假说，'
+                 '并非仅靠时间相邻就已证明原因。')
+    return details,folds,float(WEIGHTS@total),float(WEIGHTS@total0),report,explanation
 
 
 def monthly_section(daily):
@@ -100,10 +116,16 @@ def monthly_section(daily):
     original=sse(0,n)
     cost,i,j=min((sse(0,i)+sse(i,j)+sse(j,n),i,j) for i in range(3,n-5) for j in range(i+3,n-2))
     last=np.stack([v for _,v in means[j:]])
+    stable=np.stack([v for m,v in means if m>='2014-04'])
     note=(f'描述性三段水位拟合的断点在 **{means[i][0]}、{means[j][0]}**；'
           f'相较单一常数水位，月度对数均值 SSE 降低 {(original-cost)/original:.1%}。'
           f'最近 {n-j} 月的月均值变异系数为申购 {last[:,0].std()/last[:,0].mean():.1%}、'
           f'赎回 {last[:,1].std()/last[:,1].mean():.1%}。'
+          f'以2014-04为候选近期稳定起点，4–8月月均值的CV为申购'
+          f'{stable[:,0].std()/stable[:,0].mean():.1%}、赎回'
+          f'{stable[:,1].std()/stable[:,1].mean():.1%}；'
+          f'赎回月均值范围 {stable[:,1].min()/1e8:.2f}–{stable[:,1].max()/1e8:.2f}亿元，'
+          '其中6月显著偏高。申购较稳定，不代表两目标已同时平稳；'
           '断点是回顾性描述，不能用作统计平稳性的证明。')
     return rows,note
 
@@ -165,7 +187,7 @@ def pulse_section(daily):
     for k,target in enumerate(TARGETS):
         y=daily.iloc[:,k].to_numpy()
         out=[]
-        for i in range(len(y)):
+        for i in range(28,len(y)):
             neighbors=[y[j] for j in range(max(0,i-28),min(len(y),i+29))
                        if j!=i and abs(j-i)%7==0]
             if len(neighbors)<4:
@@ -245,7 +267,7 @@ def generate(daily,source):
     assert daily.index.min()==pd.Timestamp('2013-07-01')
     assert daily.index.max()==pd.Timestamp('2014-08-31')
     best=backtest(daily).iloc[0]
-    errors,ablation,mainproxy,zero,report=errors_section(daily,best)
+    errors,ablation,mainproxy,zero,report,explanation=errors_section(daily,best)
     months,breakinfo=monthly_section(daily)
     calendar,stability=calendar_section(daily)
     pulses,pulsesums=pulse_section(daily)
@@ -265,7 +287,7 @@ def generate(daily,source):
         '正偏差为预测高估。水位偏差占MSE=30×mean(预测−真实)²/Σ(预测−真实)²，'
         '结构RMSE=std(预测−真实)。去偏上界使用本折所有真实标签求偏差后修正预测，'
         '只能用于诊断，绝不可用于模型训练、实际预测或宣称真实提分。','',
-        *errors,'',
+        *errors,'',explanation,'',
         '下表在不改Exp-03模型结构、目标融合比例或节假日后处理前提下，'
         '仅将所有weekly子模型的momentum设为0，对比原预测；不重新选模：','',
         *ablation,'',
@@ -274,7 +296,7 @@ def generate(daily,source):
         '## 2. 历史水位、断点与异常脉冲','',
         *months,'',breakinfo,'',
         '脉冲定义：历史某日与前后各28天的相同星期日中位数相比，大于等于1.8倍或'
-        '小于等于其倒数（至少4个邻近日）。对近28日均值影响=(实际−局部基准)/该28天真实金额之和。'
+        '小于等于其倒数（至少4个邻近日，且该日已有完整28天历史）。对近28日均值影响=(实际−局部基准)/该28天真实金额之和。'
         '这里只能回顾性诊断；建模时不能用未来邻近日来检测。','',
         *pulsesums,'',*pulses,'',
         '异常日期可能是业务活动、周期结构或数据波动，未获得外部事件证据前不赋予原因。','',
