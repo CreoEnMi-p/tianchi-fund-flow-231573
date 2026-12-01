@@ -19,6 +19,10 @@ jobs:
       - name: Check diagnostics and CSV contract
         run: python -m unittest discover -s tests -v
       - run: python src/forecast.py
+      - name: Reproduce Exp-04 historical EDA (mirror only)
+        run: |
+          python src/eda.py --output outputs/eda_report.md
+          if test -f docs/EDA_REPORT.md; then diff -u docs/EDA_REPORT.md outputs/eda_report.md; fi
       - name: Validate Exp-03 submission format
         run: python src/check_submission.py outputs/exp03_submission.csv
       - name: Validate official submission format
@@ -43,6 +47,7 @@ jobs:
           name: forecast-201409
           path: |
             outputs/submission.csv
+            outputs/eda_report.md
             outputs/baseline_submission.csv
             outputs/calendar_diagnostics.csv
             outputs/calendar_summary.json
