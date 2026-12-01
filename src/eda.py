@@ -95,7 +95,7 @@ def errors_section(daily,best):
     peak_info=(f'6月单日赎回峰值 {june_redeem[june_peak]/1e8:.2f}亿元'
                f'（{pd.date_range(FOLDS[1],periods=30)[june_peak]:%Y-%m-%d}），'
                f'为该月日均的 {june_redeem[june_peak]/june_redeem.mean():.2f} 倍。')
-    explanation=(explain(1)+'；'+explain(2)+'。'+peak_info
+    explanation=(explain(1)+'；'+explain(2)+'。'+peak_info+
                  f'7月全目标动量消融差值 {total[2]-total0[2]:+.2f} proxy。'
                  '据此：6月赎回兼有水位低估与高频形状误差；'
                  '7月赎回偏向持续性高估，6月高水位的外推是可检验的机制假说，'
