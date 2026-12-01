@@ -8,8 +8,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from forecast import COLS, FOLDS, backtest, calendar_model, load_daily
-from holiday_calendar import HOLIDAY_PERIODS, calendar_flags
+from forecast import COLS, FOLDS, backtest, calendar_model, load_daily, simple, regression
+from holiday_calendar import HOLIDAY_PERIODS, calendar_flags, adjust_for_calendar
 from target_selection import ALTERNATIVES, choose
 
 WEIGHTS = np.array([.15,.20,.30,.35])
@@ -25,28 +25,75 @@ def historical(daily):
     return daily.loc[:'2014-08-31',COLS].copy()
 
 
-def frozen_momentum(daily,best,selection,momentum):
-    """Compare fixed Exp-03 setup with every weekly momentum set to a fixed value."""
+def no_trend_calendar(daily, start, name, params):
+    """Keep the fitted weekday/month factors AND 28-day level; remove only ratio extrapolation.
+
+    Uses the original simple() output divided by its exact extrapolation factor.
+    The same historical predictor is passed to the frozen holiday correction so
+    its pre-cutoff reference predictions are also consistent with this ablation.
+    """
+    start=pd.Timestamp(start)
+    hist=daily.loc[daily.index<start]
+    dates=pd.date_range(start,periods=30)
+
+    def predict(history, days):
+        if name=='ridge':
+            return regression(history,days,**params)
+        if name!='weekly':
+            raise ValueError(f'Unsupported Exp-04 component: {name}')
+        raw=simple(history,days,**params)
+        m=params['momentum']
+        if m<=.5:
+            return raw
+        d28=history.tail(28).mean().to_numpy()
+        p28=history.iloc[-56:-28].mean().to_numpy()
+        ratio=np.clip(d28/np.maximum(p28,1),.85,1.15)
+        return raw/(ratio**((m-.5)*.55))[None,:]
+
+    return adjust_for_calendar(hist,dates,predict(hist,dates),predict)
+
+
+def frozen_momentum(daily,best,selection,momentum=None,drop_trend=False):
+    """Fixed Exp-03 selection; optionally change level mixing or only trend ratio."""
     preds=[]
     for start in FOLDS:
-        params=json.loads(best['params'])
-        if best['name']=='weekly':
-            params['momentum']=momentum
-        base=calendar_model(daily,start,best['name'],**params)
+        def component(name,original):
+            args=dict(original)
+            if name=='weekly' and momentum is not None:
+                args['momentum']=momentum
+            if drop_trend:
+                return no_trend_calendar(daily,start,name,args)
+            return calendar_model(daily,start,name,**args)
+
+        base=component(best['name'],json.loads(best['params']))
         result=base.copy()
         for k,which in enumerate(('purchase','redeem')):
             opt=selection[which]
             if opt['alternative']<0:
                 continue
             _,name,args=ALTERNATIVES[opt['alternative']]
-            args=dict(args)
-            if name=='weekly':
-                args['momentum']=momentum
-            alternative=calendar_model(daily,start,name,**args)
+            alternative=component(name,args)
             w=opt['blend_weight']
             result[:,k]=(1-w)*base[:,k]+w*alternative[:,k]
         preds.append(result)
     return np.stack(preds)
+
+
+def pulse_events(daily,k):
+    """Retrospective local-same-weekday anomalies; not valid as forecast features."""
+    y=daily.iloc[:,k].to_numpy()
+    out=[]
+    for i in range(28,len(y)):
+        neighbors=[y[j] for j in range(max(0,i-28),min(len(y),i+29))
+                   if j!=i and abs(j-i)%7==0]
+        if len(neighbors)<4:
+            continue
+        reference=np.median(neighbors)
+        ratio=y[i]/max(reference,1)
+        if ratio>=1.8 or ratio<=1/1.8:
+            impact=(y[i]-reference)/max(np.sum(y[i-27:i+1]),1)
+            out.append((abs(np.log(ratio)),i,ratio,impact))
+    return out
 
 
 def score(pred,actual):
@@ -58,15 +105,22 @@ def score(pred,actual):
 def errors_section(daily,best):
     report,_,pred=choose(daily,best)
     actual=np.stack([daily.loc[pd.date_range(s,periods=30),COLS].to_numpy() for s in FOLDS])
-    ablation=frozen_momentum(daily,best,report['selection'],0.)
+    no_ratio=frozen_momentum(daily,best,report['selection'],drop_trend=True)
+    no_momentum=frozen_momentum(daily,best,report['selection'],momentum=0.)
     target,total,bad=score(pred,actual)
-    target0,total0,bad0=score(ablation,actual)
-    details=['| 月份 / 目标 | mean(预测-真实),亿元 | 有符号相对误差均值 / 中位数 | 水位偏差占MSE | 结构RMSE,亿元 | >30% 原→去偏上界 | 动量原版-置零 proxy |',
+    only_level,level_total,level_bad=score(no_ratio,actual)
+    zero_target,zero_total,zero_bad=score(no_momentum,actual)
+    details=['| 月份 / 目标 | mean(预测-真实),亿元 | 有符号相对误差均值 / 中位数 | 水位偏差占MSE | 结构RMSE,亿元 | >30% 原→后验均值平移 | 仅外推项贡献 proxy |',
              '|---|---:|---:|---:|---:|---:|---:|']
+    pulse_days={daily.index[i] for _,i,_,_ in pulse_events(daily,1)}
     daily_rows=[]
+    crossover=['| 月份(赎回) | 原>30% 高估/低估 | 星期分布(一至日) | 假期/调休交集 | 脉冲交集 | 后验平移后原超阈值仍存在 / 新增 | 原超阈值中非假期非脉冲 |',
+               '|---|---:|---|---:|---:|---:|---:|']
+    examples=[]
     for i,start in enumerate(FOLDS):
+        dates=pd.date_range(start,periods=30)
         bias_vector=(pred[i]-actual[i]).mean(axis=0)
-        for d,date in enumerate(pd.date_range(start,periods=30)):
+        for d,date in enumerate(dates):
             err=pred[i,d]-actual[i,d]
             signed=err/np.maximum(actual[i,d],1)
             daily_rows.append({
@@ -76,45 +130,57 @@ def errors_section(daily,best):
                 'purchase_structural_error_cents':float(err[0]-bias_vector[0]),
                 'redeem_structural_error_cents':float(err[1]-bias_vector[1]),
                 'purchase_over30':bool(abs(signed[0])>.3),
-                'redeem_over30':bool(abs(signed[1])>.3)
+                'redeem_over30':bool(abs(signed[1])>.3),
             })
         for k,t in enumerate(TARGETS):
             y=actual[i,:,k]
             e=pred[i,:,k]-y
             bias=e.mean()
-            oracle=np.maximum(pred[i,:,k]-bias,0)
-            oracle_count=int((np.abs(oracle-y)/np.maximum(y,1)>.3).sum())
+            shifted=np.maximum(pred[i,:,k]-bias,0)
+            after_bad=np.abs(shifted-y)/np.maximum(y,1)>.3
             details.append(f'| {start[5:7]} / {t} | {bias/1e8:+.2f} | '
                            f'{pct(np.mean(e/np.maximum(y,1)))} / {pct(np.median(e/np.maximum(y,1)))} | '
                            f'{30*bias*bias/np.maximum(np.sum(e*e),1):.0%} | {e.std()/1e8:.2f} | '
-                           f'{int(bad[i,:,k].sum())}→{oracle_count} | {target[i,k]-target0[i,k]:+.2f} |')
-    folds=['| 折 | 原 Exp-03 proxy | 动量置零 proxy | 原-置零 | >30%日期并集 原→置零 |',
-           '|---|---:|---:|---:|---:|']
+                           f'{int(bad[i,:,k].sum())}→{int(after_bad.sum())} | {target[i,k]-only_level[i,k]:+.2f} |')
+        if i not in (1,2):
+            continue
+        y=actual[i,:,1]
+        e=pred[i,:,1]-y
+        flagged=bad[i,:,1]
+        shifted=np.maximum(pred[i,:,1]-bias_vector[1],0)
+        shifted_bad=np.abs(shifted-y)/np.maximum(y,1)>.3
+        mask=calendar_flags(dates)
+        holiday=(mask['is_holiday_break']|mask['is_makeup_workday']).to_numpy()
+        pulse=np.array([day in pulse_days for day in dates])
+        weekday=np.array([int((flagged&(dates.dayofweek==w)).sum()) for w in range(7)])
+        remained=flagged&shifted_bad
+        new=(~flagged)&shifted_bad
+        orphan=flagged&~holiday&~pulse
+        crossover.append(f'| {start[:7]} | {int((flagged&(e>0)).sum())}/{int((flagged&(e<0)).sum())} | '
+                         f'{"/".join(map(str,weekday))} | {int((flagged&holiday).sum())} | '
+                         f'{int((flagged&pulse).sum())} | {int(remained.sum())}/{int(new.sum())} | {int(orphan.sum())} |')
+        bad_dates='、'.join(f'{date:%m-%d}({pct(e[j]/max(y[j],1))})'
+                          for j,date in enumerate(dates) if flagged[j])
+        residual_dates='、'.join(f'{date:%m-%d}' for j,date in enumerate(dates) if shifted_bad[j])
+        examples.append(f'{start[5:7]}月原始超阈值赎回日期（括号内为有符号误差）：{bad_dates}。'
+                        f'后验均值平移后所有超阈值日期：{residual_dates}。')
+    folds=['| 折 | Exp-03 原版 | 固定28日水位、关闭外推 | momentum=0(水位换窗) | 外推贡献 原-无外推 | 水位窗口贡献 无外推-全置零 | >30%并集 原/无外推/全置零 |',
+           '|---|---:|---:|---:|---:|---:|---:|']
     for i,start in enumerate(FOLDS):
-        folds.append(f'| {start[:7]} | {total[i]:.2f} | {total0[i]:.2f} | {total[i]-total0[i]:+.2f} | '
-                     f'{int(bad[i].any(axis=1).sum())}→{int(bad0[i].any(axis=1).sum())} |')
-    def explain(i):
-        k=1  # redemption is the main contributor in June and July
-        y=actual[i,:,k]
-        err=pred[i,:,k]-y
-        bias=err.mean()
-        old=int(bad[i,:,k].sum())
-        oracle=int((np.abs(np.maximum(pred[i,:,k]-bias,0)-y)/np.maximum(y,1)>.3).sum())
-        share=30*bias*bias/max(np.sum(err*err),1)
-        return (f'{FOLDS[i][5:7]}月赎回均值有符号偏差 {bias/1e8:+.2f}亿元，'
-                f'水位偏差解释 {share:.0%} 的平方误差，>30% 为 {old}/30，'
-                f'用整折真值做非部署的去偏上界后为 {oracle}/30')
-    june_redeem=actual[1,:,1]
-    june_peak=int(np.argmax(june_redeem))
-    peak_info=(f'6月单日赎回峰值 {june_redeem[june_peak]/1e8:.2f}亿元'
-               f'（{pd.date_range(FOLDS[1],periods=30)[june_peak]:%Y-%m-%d}），'
-               f'为该月日均的 {june_redeem[june_peak]/june_redeem.mean():.2f} 倍。')
-    explanation=(explain(1)+'；'+explain(2)+'。'+peak_info+
-                 f'7月全目标动量消融差值 {total[2]-total0[2]:+.2f} proxy。'
-                 '据此：6月赎回兼有水位低估与高频形状误差；'
-                 '7月赎回偏向持续性高估，6月高水位的外推是可检验的机制假说，'
-                 '并非仅靠时间相邻就已证明原因。')
-    return details,folds,float(WEIGHTS@total),float(WEIGHTS@total0),report,explanation,pd.DataFrame(daily_rows)
+        folds.append(f'| {start[:7]} | {total[i]:.2f} | {level_total[i]:.2f} | {zero_total[i]:.2f} | '
+                     f'{total[i]-level_total[i]:+.2f} | {level_total[i]-zero_total[i]:+.2f} | '
+                     f'{int(bad[i].any(axis=1).sum())}/{int(level_bad[i].any(axis=1).sum())}/'
+                     f'{int(zero_bad[i].any(axis=1).sum())} |')
+    june=actual[1,:,1]
+    peak=int(np.argmax(june))
+    explanation=(f'6月赎回平均低估 {abs((pred[1,:,1]-june).mean())/1e8:.2f}亿元；'
+                 f'6/25赎回真实峰值 {june[peak]/1e8:.2f}亿元（当月日均的 {june[peak]/june.mean():.2f}倍）。'
+                 '7月赎回出现持续性高估；同月MSE的水位占比仅是代数分解，'
+                 '并非这些超阈值天数的因果归因。跨表关联显示哪些异常与周次、假日、历史脉冲重叠，'
+                 '其余日期只能归为未被上述标签解释的结构误差。')
+    return (details,folds,float(WEIGHTS@total),float(WEIGHTS@level_total),
+            float(WEIGHTS@zero_total),report,explanation,crossover,examples,
+            pd.DataFrame(daily_rows))
 
 
 def monthly_section(daily):
@@ -206,19 +272,7 @@ def pulse_section(daily):
           '|---|---|---|---:|---:|']
     summary=[]
     for k,target in enumerate(TARGETS):
-        y=daily.iloc[:,k].to_numpy()
-        out=[]
-        # A complete 28-day lookback avoids artificial 5-day "mean impacts" at the left edge.
-        for i in range(28,len(y)):
-            neighbors=[y[j] for j in range(max(0,i-28),min(len(y),i+29))
-                       if j!=i and abs(j-i)%7==0]
-            if len(neighbors)<4:
-                continue
-            reference=np.median(neighbors)
-            ratio=y[i]/max(reference,1)
-            if ratio>=1.8 or ratio<=1/1.8:
-                impact=(y[i]-reference)/max(np.sum(y[i-27:i+1]),1)
-                out.append((abs(np.log(ratio)),i,ratio,impact))
+        out=pulse_events(daily,k)
         high=sorted((z for z in out if z[2]>=1.8),reverse=True)
         low=sorted((z for z in out if z[2]<=1/1.8),reverse=True)
         overlap=sum(bool(schedule[i]) for _,i,_,_ in out)
@@ -295,7 +349,7 @@ def generate(daily,source,daily_output=None):
     assert daily.index.min()==pd.Timestamp('2013-07-01')
     assert daily.index.max()==pd.Timestamp('2014-08-31')
     best=backtest(daily).iloc[0]
-    errors,ablation,mainproxy,zero,report,explanation,daily_errors=errors_section(daily,best)
+    errors,ablation,mainproxy,without_trend,without_momentum,report,explanation,crossover,cross_dates,daily_errors=errors_section(daily,best)
     if daily_output is not None:
         detail_path=Path(daily_output)
         detail_path.parent.mkdir(parents=True,exist_ok=True)
@@ -317,16 +371,22 @@ def generate(daily,source,daily_output=None):
         f'赎回 {report["independent"]["redeem_cv_proxy"]:.4f}），'
         f'加权 MAPE **{report["independent"]["cv_mape"]:.2%}**。','',
         '正偏差为预测高估。水位偏差占MSE=30×mean(预测−真实)²/Σ(预测−真实)²，'
-        '结构RMSE=std(预测−真实)。去偏上界使用本折所有真实标签求偏差后修正预测，'
-        '只能用于诊断，绝不可用于模型训练、实际预测或宣称真实提分。','',
+        '结构RMSE=std(预测−真实)。全折后验均值平移诊断（非部署）使用本折所有真值计算 '
+        'pred−mean(pred−true)，仅在固定加性平移下最小化金额MSE；'
+        '绝非相对误差、>30%日期数或proxy的上界，不能部署或拿来宣称提分。','',
         *errors,'',explanation,'',
+        '6–7月赎回>30%失分日交叉（星期分布依次周一至周日；脉冲使用全历史前后28日同星期回顾性检测，均非因果归因）：','',
+        *crossover,'',*cross_dates,'',
         '5–8月逐日签名相对误差、去整折水位后的结构残差及>30%标记，'
         '可复现地导出到 outputs/eda_daily.csv（120行，无9月真值）。','',
-        '下表在不改Exp-03模型结构、目标融合比例或节假日后处理前提下，'
-        '仅将所有weekly子模型的momentum设为0，对比原预测；不重新选模：','',
+        '三组对照保持同一Exp-03选模、融合系数、相同四折：原版；'
+        '固定原近28日level和weekday/月内形状，**仅剥离ratio**((momentum−0.5)×0.55)趋势外推乘子**；'
+        '以及momentum=0使level变成112日衰减中心。'
+        '假期参考预测也采用对应消融，避免校准口径不一致。各项代理分差可相加，但不应混称趋势贡献：','',
         *ablation,'',
-        f'四折加权原版减去动量置零 **{mainproxy-zero:+.2f} proxy**'
-        f'（原版 {mainproxy:.2f}，置零 {zero:.2f}）。注意逐月净收益符号相反的情况。','',
+        f'四折加权纯外推项净贡献 **{mainproxy-without_trend:+.2f} proxy**；'
+        f'保留无外推模型但将28日水位切换至衰减长窗的净差值 **{without_trend-without_momentum:+.2f} proxy**。'
+        '后一项是水位窗口敏感性，不可归功于ratio趋势；逐折方向可能不同。','',
         '## 2. 历史水位、断点与异常脉冲','',
         *months,'',breakinfo,'',
         '脉冲定义：历史某日与前后各28天的相同星期日中位数相比，大于等于1.8倍或'
