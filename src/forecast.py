@@ -293,6 +293,10 @@ def main():
     p.add_argument('--calendar-diagnostics', default='outputs/calendar_diagnostics.csv')
     p.add_argument('--calendar-summary', default='outputs/calendar_summary.json')
     p.add_argument('--calendar-september', default='outputs/calendar_september.csv')
+    p.add_argument('--calendar-output', default='outputs/calendar_submission.csv')
+    p.add_argument('--exp03-output', default='outputs/exp03_submission.csv')
+    p.add_argument('--exp03-summary', default='outputs/exp03_summary.json')
+    p.add_argument('--exp03-diagnostics', default='outputs/exp03_diagnostics.csv')
     opts = p.parse_args()
     daily=load_daily(opts.data)
     results=backtest(daily)
@@ -301,20 +305,34 @@ def main():
     best=results.iloc[0]
     params = json.loads(best['params'])
     baseline_pred = model(daily, '2014-09-01', best['name'], **params)
-    pred = calendar_model(daily, '2014-09-01', best['name'], **params)
+    calendar_pred = calendar_model(daily, '2014-09-01', best['name'], **params)
+    # Use the latest calendar-adjusted main as the frozen, leak-free comparator.
+    # Independent target selection is guarded against any newly >30%-wrong date.
+    from target_selection import choose, predict_selected, export_artifacts, print_exp03
+    exp03_report, _, exp03_cv_pred = choose(daily, best)
+    exp03_report['data_source'] = 'official/local supplied file' if opts.data else 'public aggregated mirror'
+    selection = (exp03_report['selection']['purchase'], exp03_report['selection']['redeem'])
+    pred = predict_selected(daily, '2014-09-01', best, selection)
+    export_artifacts(daily, exp03_report, exp03_cv_pred, pred,
+                     opts.exp03_output, opts.exp03_summary, opts.exp03_diagnostics)
     forecast=pd.DataFrame({'report_date':pd.date_range('2014-09-01', periods=30).strftime('%Y%m%d'),
                            'purchase':np.rint(pred[:,0]).astype('int64'), 'redeem':np.rint(pred[:,1]).astype('int64')})
     assert (forecast[['purchase','redeem']]>=0).all().all() and len(forecast)==30
     assert forecast.report_date.iloc[[0,-1]].to_list()==['20140901','20140930']
+    calendar_forecast = forecast.copy()
+    calendar_forecast['purchase'] = np.rint(calendar_pred[:, 0]).astype('int64')
+    calendar_forecast['redeem'] = np.rint(calendar_pred[:, 1]).astype('int64')
     baseline_forecast = forecast.copy()
     baseline_forecast['purchase'] = np.rint(baseline_pred[:, 0]).astype('int64')
     baseline_forecast['redeem'] = np.rint(baseline_pred[:, 1]).astype('int64')
     for filename in (opts.output, opts.validation, opts.baseline_output,
-                     opts.calendar_diagnostics, opts.calendar_summary, opts.calendar_september):
+                     opts.calendar_diagnostics, opts.calendar_summary, opts.calendar_september,
+                     opts.calendar_output):
         Path(filename).parent.mkdir(parents=True, exist_ok=True)
     # Official sample has *no header*, exactly three comma-separated integer columns.
     forecast.to_csv(opts.output,header=False,index=False)
     baseline_forecast.to_csv(opts.baseline_output,header=False,index=False)
+    calendar_forecast.to_csv(opts.calendar_output,header=False,index=False)
     results.to_csv(opts.validation,index=False)
     summary, daily_diagnostics = baseline_diagnostics(daily, best)
     calendar_summary, calendar_rows = baseline_diagnostics(daily, best, predictor=calendar_model)
@@ -334,8 +352,10 @@ def main():
     sep.insert(0, 'report_date', days.strftime('%Y%m%d'))
     sep['baseline_purchase'] = baseline_forecast['purchase'].to_numpy()
     sep['baseline_redeem'] = baseline_forecast['redeem'].to_numpy()
-    sep['calendar_purchase'] = forecast['purchase'].to_numpy()
-    sep['calendar_redeem'] = forecast['redeem'].to_numpy()
+    sep['calendar_purchase'] = calendar_forecast['purchase'].to_numpy()
+    sep['calendar_redeem'] = calendar_forecast['redeem'].to_numpy()
+    sep['independent_purchase'] = forecast['purchase'].to_numpy()
+    sep['independent_redeem'] = forecast['redeem'].to_numpy()
     sep.to_csv(opts.calendar_september, index=False)
     with open(opts.summary, 'w', encoding='utf-8') as out:
         json.dump(summary, out, ensure_ascii=False, indent=2)
@@ -353,6 +373,7 @@ def main():
             .45 * treatment_fold['purchase_proxy'] + .55 * treatment_fold['redeem_proxy'],
             baseline_fold['either_over30_days'], treatment_fold['either_over30_days'],
             baseline_fold['max_daily_relative_error'], treatment_fold['max_daily_relative_error']))
+    print_exp03(exp03_report)
     print('September calendar-sensitive days:')
     print(sep.loc[sep['is_holiday_break'] | sep['is_makeup_workday'] |
                   sep['is_pre_holiday_2d'], [
@@ -361,7 +382,7 @@ def main():
                       'baseline_redeem', 'calendar_redeem']].to_string(index=False))
     print('Prediction preview:')
     print(forecast.to_string(index=False))
-    print('Wrote calendar submission and baseline/adjusted diagnostics to outputs')
+    print('Wrote independent-target submission, frozen calendar submission and all diagnostics to outputs')
 
 if __name__ == '__main__':
     main()
