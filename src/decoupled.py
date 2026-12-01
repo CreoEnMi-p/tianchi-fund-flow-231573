@@ -29,7 +29,13 @@ def predict_level_shape(history, future):
     """
     future = pd.DatetimeIndex(future)
     shape = _clean(history.tail(112))
-    y = shape.to_numpy(dtype=float)
+    y = shape.to_numpy(dtype=float).copy()
+    # Weekday-specific winsorization prevents a single historical spike from
+    # shifting *both* the global mean and the weekday factors by orders of magnitude.
+    for weekday in range(7):
+        selected = np.asarray(shape.index.dayofweek == weekday)
+        lo, hi = np.quantile(y[selected], [.10, .90], axis=0)
+        y[selected] = np.clip(y[selected], lo, hi)
     weights = np.exp(np.linspace(-1.4, 0, len(shape)))
     center = np.average(y, axis=0, weights=weights)
     factors = np.empty((7, 2))
