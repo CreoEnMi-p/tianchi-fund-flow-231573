@@ -100,7 +100,7 @@ class EDATests(unittest.TestCase):
             self.assertIn(item,content)
         self.assertNotIn('20140901,',content)
         self.assertIn('后验均值平移诊断（非部署）',content)
-        self.assertIn('固定28日水位、关闭外推',content)
+        self.assertIn('水位保持不变、关闭外推',content)
         self.assertIn('lag +1',content)
         self.assertNotIn('去偏上界',content)
 
