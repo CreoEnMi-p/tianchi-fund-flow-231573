@@ -23,6 +23,17 @@ jobs:
         run: python src/check_submission.py outputs/exp03_submission.csv
       - name: Validate official submission format
         run: python src/check_submission.py outputs/submission.csv
+      - name: Assert Exp-03 acceptance and identical candidate output
+        run: |
+          python - <<'PY'
+          import json
+          with open('outputs/exp03_summary.json', encoding='utf-8') as f:
+              r = json.load(f)
+          assert r['accepted'] and r['cv_proxy_delta'] > 0
+          assert r['nondegrading_folds'] >= 3
+          assert not r['new_over30_date_targets']
+          PY
+          cmp outputs/submission.csv outputs/exp03_submission.csv
       - name: Guard frozen Exp-02 calendar forecast
         run: echo "b9c9e25eb8bd56883500b35541a049d5c5e5c9bee82e7baa1919f1e59442fdd4  outputs/calendar_submission.csv" | sha256sum -c -
       - name: Guard original frozen baseline predictions (Exp-02)
