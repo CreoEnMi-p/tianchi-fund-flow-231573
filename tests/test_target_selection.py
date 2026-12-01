@@ -29,8 +29,8 @@ class TargetSelectionTests(unittest.TestCase):
         others = [np.full((4, 30, 2), 200.) for _ in ALTERNATIVES]
         chosen = (_options()[1], _options()[0])
         combined = _combine(base, others, chosen)
-        np.testing.assert_array_equal(combined[:, :, 0], 120.)
-        np.testing.assert_array_equal(combined[:, :, 1], 100.)
+        np.testing.assert_array_equal(combined[:, :, 0], np.full((4, 30), 120.))
+        np.testing.assert_array_equal(combined[:, :, 1], np.full((4, 30), 100.))
 
     def test_four_fold_safety_and_cutoff(self):
         df = data()
