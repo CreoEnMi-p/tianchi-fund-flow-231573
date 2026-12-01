@@ -210,28 +210,18 @@ def predict_selected(daily, start, best, selection):
     return np.maximum(out, 0)
 
 
-def main():
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--data', default=None)
-    parser.add_argument('--output', default='outputs/exp03_submission.csv')
-    parser.add_argument('--summary', default='outputs/exp03_summary.json')
-    parser.add_argument('--diagnostics', default='outputs/exp03_diagnostics.csv')
-    args = parser.parse_args()
-    daily = load_daily(args.data)
-    report, best, pred = choose(daily)
-    report['data_source'] = 'official/local supplied file' if args.data else 'public aggregated mirror'
+def export_artifacts(daily, report, pred, sep_pred, output, summary, diagnostics):
+    """Persist a reproducible independent-target experiment and its 30-day forecast."""
     future = pd.date_range('2014-09-01', periods=30)
-    sep_pred = predict_selected(daily, '2014-09-01', best,
-                                (report['selection']['purchase'], report['selection']['redeem']))
     submission = pd.DataFrame({
         'report_date': future.strftime('%Y%m%d'),
         'purchase': np.rint(sep_pred[:, 0]).astype('int64'),
         'redeem': np.rint(sep_pred[:, 1]).astype('int64'),
     })
-    for name in (args.output, args.summary, args.diagnostics):
+    for name in (output, summary, diagnostics):
         Path(name).parent.mkdir(parents=True, exist_ok=True)
-    submission.to_csv(args.output, header=False, index=False)
-    with open(args.summary, 'w', encoding='utf-8') as fh:
+    submission.to_csv(output, header=False, index=False)
+    with open(summary, 'w', encoding='utf-8') as fh:
         json.dump(report, fh, ensure_ascii=False, indent=2)
     actual = _fold_data(daily)
     relative = np.abs(pred - actual) / np.maximum(actual, 1)
@@ -245,7 +235,11 @@ def main():
                 'purchase_over30': bool(relative[fold_i, j, 0] > .30),
                 'redeem_over30': bool(relative[fold_i, j, 1] > .30),
             })
-    pd.DataFrame(rows).to_csv(args.diagnostics, index=False)
+    pd.DataFrame(rows).to_csv(diagnostics, index=False)
+    return submission
+
+
+def print_exp03(report):
     print('Exp-03 accepted:', report['accepted'])
     print('Exp-03 independent target selections:', report['selection'])
     print('Exp-03 baseline cv_proxy={:.4f} purchase={:.4f} redeem={:.4f}'.format(
@@ -254,6 +248,14 @@ def main():
     print('Exp-03 proposed cv_proxy={:.4f} purchase={:.4f} redeem={:.4f} delta={:+.4f}'.format(
         report['independent']['cv_proxy'], report['independent']['purchase_cv_proxy'],
         report['independent']['redeem_cv_proxy'], report['cv_proxy_delta']))
+    print('Exp-03 MAPE purchase {:.4%}->{:.4%}, redeem {:.4%}->{:.4%}, '
+          'combined {:.4%}->{:.4%}'.format(
+              report['baseline']['purchase_cv_mape'], report['independent']['purchase_cv_mape'],
+              report['baseline']['redeem_cv_mape'], report['independent']['redeem_cv_mape'],
+              report['baseline']['cv_mape'], report['independent']['cv_mape']))
+    print('Exp-03 global max relative error {:.2%}->{:.2%}'.format(
+        report['baseline']['max_daily_relative_error'],
+        report['independent']['max_daily_relative_error']))
     print('Exp-03 nondegrading folds:', report['nondegrading_folds'],
           'new >30% date-targets:', len(report['new_over30_date_targets']))
     for old, new in zip(report['baseline']['folds'], report['independent']['folds']):
@@ -269,6 +271,23 @@ def main():
                   old['either_over30_days'], new['either_over30_days']))
     if not report['accepted']:
         print('Exp-03: no candidate clears all guards; submission remains frozen calendar baseline')
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--data', default=None)
+    parser.add_argument('--output', default='outputs/exp03_submission.csv')
+    parser.add_argument('--summary', default='outputs/exp03_summary.json')
+    parser.add_argument('--diagnostics', default='outputs/exp03_diagnostics.csv')
+    args = parser.parse_args()
+    daily = load_daily(args.data)
+    report, best, pred = choose(daily)
+    report['data_source'] = 'official/local supplied file' if args.data else 'public aggregated mirror'
+    selection = (report['selection']['purchase'], report['selection']['redeem'])
+    sep_pred = predict_selected(daily, '2014-09-01', best, selection)
+    export_artifacts(daily, report, pred, sep_pred,
+                     args.output, args.summary, args.diagnostics)
+    print_exp03(report)
 
 
 if __name__ == '__main__':
