@@ -8,6 +8,8 @@ from urllib.request import urlopen
 import numpy as np
 import pandas as pd
 
+from holiday_calendar import adjust_for_calendar, calendar_flags
+
 COLS = ['total_purchase_amt', 'total_redeem_amt']
 MIRROR_URL = 'https://raw.githubusercontent.com/zhouben3/yuebao-forecast/master/new/date_label.csv'
 FOLDS = ['2014-05-01', '2014-06-01', '2014-07-01', '2014-08-01']
@@ -116,6 +118,29 @@ def model(daily, start, name, **args):
     raise ValueError(name)
 
 
+def calendar_model(daily, start, name, **args):
+    """Postprocess a frozen baseline model using only pre-cutoff holiday evidence."""
+    start = pd.Timestamp(start)
+    history = daily.loc[daily.index < start]
+    future = pd.date_range(start, periods=30)
+
+    def historical_predict(hist, dates):
+        if name == 'weekly':
+            return simple(hist, dates, **args)
+        if name == 'ridge':
+            return regression(hist, dates, **args)
+        if name == 'blend':
+            a = simple(hist, dates, window=args['window'],
+                       weekday_shrink=args['shrink'], momentum=args['momentum'], calendar=.4)
+            b = regression(hist, dates, window=args['ridge_window'],
+                           alpha=args['alpha'], slope=args['slope'])
+            return args['weight'] * a + (1 - args['weight']) * b
+        raise ValueError(name)
+
+    baseline = model(daily, start, name, **args)
+    return adjust_for_calendar(history, future, baseline, historical_predict)
+
+
 def metrics(y, pred):
     relative = np.abs(pred-y) / np.maximum(y, 1)
     # Exact Tianchi error-to-points function is undisclosed. This is only a monotonic proxy.
@@ -127,8 +152,8 @@ def metrics(y, pred):
 
 
 
-def baseline_diagnostics(daily, best):
-    """Inspect the selected baseline on the existing four 30-day folds only."""
+def baseline_diagnostics(daily, best, predictor=model):
+    """Inspect baseline or calendar treatment on the unchanged four folds."""
     weights = np.array([.15, .20, .30, .35])
     params = json.loads(best['params'])
     rows, folds = [], []
@@ -136,7 +161,7 @@ def baseline_diagnostics(daily, best):
     for start, weight in zip(FOLDS, weights):
         future = pd.date_range(start, periods=30)
         actual = daily.loc[future].to_numpy()
-        pred = model(daily, start, best['name'], **params)
+        pred = predictor(daily, start, best['name'], **params)
         relative = np.abs(pred - actual) / np.maximum(actual, 1)
         target_proxy = np.mean((1 - np.minimum(relative, .30) / .30) * 10, axis=0) * 30
         target_mape = np.mean(relative, axis=0)
@@ -191,7 +216,7 @@ def baseline_diagnostics(daily, best):
         'folds': folds,
     }
     # Detect accidental divergence from the selection/validation path.
-    if abs(summary['cv_proxy'] - float(best['cv_proxy'])) > .000051:
+    if predictor is model and abs(summary['cv_proxy'] - float(best['cv_proxy'])) > .000051:
         raise AssertionError('Diagnostic proxy does not match the original backtest')
     return summary, pd.DataFrame(rows)
 
@@ -264,27 +289,54 @@ def main():
     p.add_argument('--validation', default='outputs/validation.csv')
     p.add_argument('--diagnostics', default='outputs/diagnostics.csv')
     p.add_argument('--summary', default='outputs/diagnostic_summary.json')
+    p.add_argument('--baseline-output', default='outputs/baseline_submission.csv')
+    p.add_argument('--calendar-diagnostics', default='outputs/calendar_diagnostics.csv')
+    p.add_argument('--calendar-summary', default='outputs/calendar_summary.json')
+    p.add_argument('--calendar-september', default='outputs/calendar_september.csv')
     opts = p.parse_args()
     daily=load_daily(opts.data)
     results=backtest(daily)
     if results.empty:
         raise RuntimeError('No valid evaluation folds')
     best=results.iloc[0]
-    pred=model(daily,'2014-09-01',best['name'],**json.loads(best['params']))
+    params = json.loads(best['params'])
+    baseline_pred = model(daily, '2014-09-01', best['name'], **params)
+    pred = calendar_model(daily, '2014-09-01', best['name'], **params)
     forecast=pd.DataFrame({'report_date':pd.date_range('2014-09-01', periods=30).strftime('%Y%m%d'),
                            'purchase':np.rint(pred[:,0]).astype('int64'), 'redeem':np.rint(pred[:,1]).astype('int64')})
     assert (forecast[['purchase','redeem']]>=0).all().all() and len(forecast)==30
     assert forecast.report_date.iloc[[0,-1]].to_list()==['20140901','20140930']
-    Path(opts.output).parent.mkdir(parents=True,exist_ok=True)
-    Path(opts.validation).parent.mkdir(parents=True,exist_ok=True)
+    baseline_forecast = forecast.copy()
+    baseline_forecast['purchase'] = np.rint(baseline_pred[:, 0]).astype('int64')
+    baseline_forecast['redeem'] = np.rint(baseline_pred[:, 1]).astype('int64')
+    for filename in (opts.output, opts.validation, opts.baseline_output,
+                     opts.calendar_diagnostics, opts.calendar_summary, opts.calendar_september):
+        Path(filename).parent.mkdir(parents=True, exist_ok=True)
     # Official sample has *no header*, exactly three comma-separated integer columns.
     forecast.to_csv(opts.output,header=False,index=False)
+    baseline_forecast.to_csv(opts.baseline_output,header=False,index=False)
     results.to_csv(opts.validation,index=False)
     summary, daily_diagnostics = baseline_diagnostics(daily, best)
+    calendar_summary, calendar_rows = baseline_diagnostics(daily, best, predictor=calendar_model)
     summary['data_source'] = 'official/local supplied file' if opts.data else 'public aggregated mirror'
+    calendar_summary['data_source'] = summary['data_source']
+    calendar_summary['model_selection'] = 'frozen baseline winner, calendar postprocessing only'
+    calendar_summary['baseline_cv_proxy'] = summary['cv_proxy']
+    calendar_summary['cv_proxy_delta'] = calendar_summary['cv_proxy'] - summary['cv_proxy']
     Path(opts.diagnostics).parent.mkdir(parents=True, exist_ok=True)
     Path(opts.summary).parent.mkdir(parents=True, exist_ok=True)
     daily_diagnostics.to_csv(opts.diagnostics, index=False)
+    calendar_rows.to_csv(opts.calendar_diagnostics, index=False)
+    with open(opts.calendar_summary, 'w', encoding='utf-8') as out:
+        json.dump(calendar_summary, out, ensure_ascii=False, indent=2)
+    days = pd.date_range('2014-09-01', periods=30)
+    sep = calendar_flags(days)
+    sep.insert(0, 'report_date', days.strftime('%Y%m%d'))
+    sep['baseline_purchase'] = baseline_forecast['purchase'].to_numpy()
+    sep['baseline_redeem'] = baseline_forecast['redeem'].to_numpy()
+    sep['calendar_purchase'] = forecast['purchase'].to_numpy()
+    sep['calendar_redeem'] = forecast['redeem'].to_numpy()
+    sep.to_csv(opts.calendar_september, index=False)
     with open(opts.summary, 'w', encoding='utf-8') as out:
         json.dump(summary, out, ensure_ascii=False, indent=2)
     print('History',len(daily),'days',daily.index[0],daily.index[-1])
@@ -292,9 +344,24 @@ def main():
     print(results.head(12).to_string(index=False))
     print('Chosen:',best['name'],best['params'])
     print_diagnostics(summary)
+    print('Calendar treatment: cv_proxy={:.4f} (delta={:+.4f}), purchase={:.4f}, redeem={:.4f}'.format(
+        calendar_summary['cv_proxy'], calendar_summary['cv_proxy_delta'],
+        calendar_summary['purchase_cv_proxy'], calendar_summary['redeem_cv_proxy']))
+    for baseline_fold, treatment_fold in zip(summary['folds'], calendar_summary['folds']):
+        print('  {}: proxy baseline={:.4f} adjusted={:.4f}; >30% either {} -> {}; max daily {:.2%} -> {:.2%}'.format(
+            baseline_fold['start'], .45 * baseline_fold['purchase_proxy'] + .55 * baseline_fold['redeem_proxy'],
+            .45 * treatment_fold['purchase_proxy'] + .55 * treatment_fold['redeem_proxy'],
+            baseline_fold['either_over30_days'], treatment_fold['either_over30_days'],
+            baseline_fold['max_daily_relative_error'], treatment_fold['max_daily_relative_error']))
+    print('September calendar-sensitive days:')
+    print(sep.loc[sep['is_holiday_break'] | sep['is_makeup_workday'] |
+                  sep['is_pre_holiday_2d'], [
+                      'report_date', 'holiday_name', 'is_makeup_workday',
+                      'is_pre_holiday_2d', 'baseline_purchase', 'calendar_purchase',
+                      'baseline_redeem', 'calendar_redeem']].to_string(index=False))
     print('Prediction preview:')
     print(forecast.to_string(index=False))
-    print('Wrote', opts.output, opts.validation, opts.diagnostics, 'and', opts.summary)
+    print('Wrote calendar submission and baseline/adjusted diagnostics to outputs')
 
 if __name__ == '__main__':
     main()
