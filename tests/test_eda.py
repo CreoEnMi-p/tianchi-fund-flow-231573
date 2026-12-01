@@ -1,5 +1,6 @@
 """Exp-04: historical cutoffs, diagnostic algebra, and report generation."""
 import json
+import tempfile
 import sys
 import unittest
 from pathlib import Path
@@ -52,7 +53,15 @@ class EDATests(unittest.TestCase):
         np.testing.assert_allclose(first,second,rtol=0,atol=0)
 
     def test_report_on_synthetic_history(self):
-        content=generate(historical(synthetic()),'synthetic history only')
+        with tempfile.TemporaryDirectory() as directory:
+            csv_path=Path(directory)/'daily.csv'
+            content=generate(historical(synthetic()),'synthetic history only',daily_output=csv_path)
+            diagnostics=pd.read_csv(csv_path,dtype={'report_date':str})
+            self.assertEqual(len(diagnostics),120)
+            self.assertEqual(diagnostics.report_date.iloc[0],'20140501')
+            self.assertEqual(diagnostics.report_date.iloc[-1],'20140830')
+            self.assertTrue((diagnostics.report_date<'20140901').all())
+            self.assertAlmostEqual(diagnostics.loc[diagnostics.fold=='2014-05-01','purchase_structural_error_cents'].mean(),0.,delta=1.)
         self.assertIn('Exp-04',content)
         for item in ('2014-05','2014-06','2014-07','2014-08','momentum','weekday','day-of-month'):
             self.assertIn(item,content)
