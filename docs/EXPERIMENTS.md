@@ -194,6 +194,6 @@
 ### 复现、交付与线上状态
 
 - `python src/forecast.py` 在无 `--data` 时从公开聚合镜像重建历史 4 折与 `outputs/exp05_summary.json`、`outputs/exp05_diagnostics.csv`、`outputs/exp05_submission.csv`。使用 `--data data/user_balance_table.csv` 则在本地官方明细上按相同规则重新计算、评估；不同数据口径应分别核验。
-- **主提交路径**：仅当新模型综合 proxy/MAPE 改善、至少 3/4 折不退化、>30% 日期并集减少，才使用 Exp-05 生成 `outputs/submission.csv`；否则回退原 Exp-03。原 `exp03_submission.csv` 保持历史对照，不会被覆盖。
-- `python -m unittest discover -s tests -v` 检验历史截点零泄露、异常脉冲稳健性、节假日映射和提交格式；CI 还锁定 Exp-02/B0 两条旧预测的 SHA-256。
+- **主提交路径**：仅当新模型综合 proxy/MAPE 改善、至少 3/4 折不退化、6 月和 7 月各自的综合 proxy 严格提升、>30% 日期并集减少，才使用 Exp-05 生成 `outputs/submission.csv`；否则回退原 Exp-03。原 `exp03_submission.csv` 保持历史对照，不会被覆盖。
+- `python -m unittest discover -s tests -v` 检验历史截点零泄露、异常脉冲稳健性、节假日映射、提交格式，以及其余门槛均满足但 6 月或 7 月单折退化时拒绝新模型（另有两折同时改善的正例）；CI 还锁定 Exp-02/B0 两条旧预测的 SHA-256。
 - 本轮数值仅代表**本地 `cv_proxy`（非天池官方分数）**。**尚无 Exp-05 线上提交或官方成绩**，提交仍由 Owner 手动进行。
