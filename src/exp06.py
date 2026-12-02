@@ -136,7 +136,7 @@ def baseline(balance, start):
 def residual_training(balance, yields, shibor, start, predictor=baseline):
     start = pd.Timestamp(start)
     xs, ys = [], []
-    # Non-overlapping monthly 30-day residuals; every label predates the cutoff.
+    # Monthly 30-day residuals; every training label predates the cutoff.
     for origin in pd.date_range("2013-11-01", start, freq="MS", inclusive="left"):
         future = pd.date_range(origin, periods=30)
         if future[-1] >= start:
