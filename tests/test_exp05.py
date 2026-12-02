@@ -3,6 +3,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -43,6 +44,31 @@ class DecoupledTests(unittest.TestCase):
         tampered.loc['2014-08-20', 'total_redeem_amt'] *= 100
         after = model(tampered, '2014-09-01', 'decoupled')
         self.assertLess(np.max(after[:, 1] / normal[:, 1]), 1.25)
+
+    def test_acceptance_requires_both_june_and_july_to_improve(self):
+        data = synthetic()
+        actual = _fold_data(data)
+        old = actual * 1.20
+        old[:, :5, :] = actual[:, :5, :] * 1.40
+
+        for weak_fold in (1, 2):
+            with self.subTest(weak_fold=FOLDS[weak_fold]):
+                proposed = actual * 1.05
+                proposed[weak_fold] = actual[weak_fold] * 1.28
+                with patch('exp05.calendar_model', side_effect=list(proposed)):
+                    report, _ = evaluate(data, old)
+                self.assertGreater(report['delta_proxy'], 0)
+                self.assertLess(report['delta_mape'], 0)
+                self.assertEqual(report['nondegrading_folds'], 3)
+                self.assertLess(report['new_over30_union'], report['old_over30_union'])
+                self.assertLess(report['after']['folds'][weak_fold]['proxy'],
+                                report['before']['folds'][weak_fold]['proxy'])
+                self.assertFalse(report['accepted'])
+
+        # Positive control: both historically weak folds improve.
+        with patch('exp05.calendar_model', side_effect=list(actual * 1.05)):
+            report, _ = evaluate(data, old)
+        self.assertTrue(report['accepted'])
 
     def test_holiday_makeup_and_submission_format(self):
         data = synthetic()
