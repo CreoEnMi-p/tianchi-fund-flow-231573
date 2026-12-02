@@ -25,9 +25,11 @@ jobs:
           if test -f docs/EDA_REPORT.md; then diff -u docs/EDA_REPORT.md outputs/eda_report.md; fi
       - name: Validate Exp-03 submission format
         run: python src/check_submission.py outputs/exp03_submission.csv
+      - name: Validate Exp-05 candidate format
+        run: python src/check_submission.py outputs/exp05_submission.csv
       - name: Validate official submission format
         run: python src/check_submission.py outputs/submission.csv
-      - name: Assert Exp-03 acceptance and identical candidate output
+      - name: Assert frozen Exp-03 acceptance
         run: |
           python - <<'PY'
           import json
@@ -37,7 +39,21 @@ jobs:
           assert r['nondegrading_folds'] >= 3
           assert not r['new_over30_date_targets']
           PY
-          cmp outputs/submission.csv outputs/exp03_submission.csv
+      - name: Assert Exp-05 four-fold acceptance (mirror; NOT official)
+        run: |
+          python - <<'PY'
+          import json
+          with open('outputs/exp05_summary.json', encoding='utf-8') as f:
+              r = json.load(f)
+          assert r['accepted'], r
+          assert r['after']['cv_proxy'] > r['before']['cv_proxy'] > 134.33
+          assert r['after']['cv_mape'] < r['before']['cv_mape'] < .197
+          assert r['nondegrading_folds'] >= 3
+          assert r['new_over30_union'] < r['old_over30_union'] == 42
+          assert r['after']['folds'][1]['proxy'] > r['before']['folds'][1]['proxy']
+          assert r['after']['folds'][2]['proxy'] > r['before']['folds'][2]['proxy']
+          PY
+          cmp outputs/submission.csv outputs/exp05_submission.csv
       - name: Guard frozen Exp-02 calendar forecast
         run: echo "b9c9e25eb8bd56883500b35541a049d5c5e5c9bee82e7baa1919f1e59442fdd4  outputs/calendar_submission.csv" | sha256sum -c -
       - name: Guard original frozen baseline predictions (Exp-02)
@@ -57,6 +73,9 @@ jobs:
             outputs/exp03_submission.csv
             outputs/exp03_summary.json
             outputs/exp03_diagnostics.csv
+            outputs/exp05_submission.csv
+            outputs/exp05_summary.json
+            outputs/exp05_diagnostics.csv
             outputs/validation.csv
             outputs/diagnostics.csv
             outputs/diagnostic_summary.json

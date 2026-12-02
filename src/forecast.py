@@ -110,6 +110,9 @@ def model(daily, start, name, **args):
         return simple(h, future, **args)
     if name == 'ridge':
         return regression(h, future, **args)
+    if name == 'decoupled':
+        from decoupled import predict_level_shape
+        return predict_level_shape(h, future)
     if name == 'blend':
         k = args['weight']
         a = simple(h, future, window=args['window'], weekday_shrink=args['shrink'], momentum=args['momentum'], calendar=.4)
@@ -125,6 +128,9 @@ def calendar_model(daily, start, name, **args):
     future = pd.date_range(start, periods=30)
 
     def historical_predict(hist, dates):
+        if name == 'decoupled':
+            from decoupled import predict_level_shape
+            return predict_level_shape(hist, dates)
         if name == 'weekly':
             return simple(hist, dates, **args)
         if name == 'ridge':
@@ -297,6 +303,9 @@ def main():
     p.add_argument('--exp03-output', default='outputs/exp03_submission.csv')
     p.add_argument('--exp03-summary', default='outputs/exp03_summary.json')
     p.add_argument('--exp03-diagnostics', default='outputs/exp03_diagnostics.csv')
+    p.add_argument('--exp05-output', default='outputs/exp05_submission.csv')
+    p.add_argument('--exp05-summary', default='outputs/exp05_summary.json')
+    p.add_argument('--exp05-diagnostics', default='outputs/exp05_diagnostics.csv')
     opts = p.parse_args()
     daily=load_daily(opts.data)
     results=backtest(daily)
@@ -312,9 +321,18 @@ def main():
     exp03_report, _, exp03_cv_pred = choose(daily, best)
     exp03_report['data_source'] = 'official/local supplied file' if opts.data else 'public aggregated mirror'
     selection = (exp03_report['selection']['purchase'], exp03_report['selection']['redeem'])
-    pred = predict_selected(daily, '2014-09-01', best, selection)
-    export_artifacts(daily, exp03_report, exp03_cv_pred, pred,
+    exp03_pred = predict_selected(daily, '2014-09-01', best, selection)
+    export_artifacts(daily, exp03_report, exp03_cv_pred, exp03_pred,
                      opts.exp03_output, opts.exp03_summary, opts.exp03_diagnostics)
+    # New independent model competes on the *same* four folds; previous
+    # selection/diagnostics remain frozen for comparison and hash guards.
+    from exp05 import evaluate as evaluate_exp05, export_artifacts as export_exp05
+    exp05_report, exp05_cv_pred = evaluate_exp05(daily, exp03_cv_pred)
+    exp05_report['data_source'] = 'official/local supplied file' if opts.data else 'public aggregated mirror'
+    exp05_pred = calendar_model(daily, '2014-09-01', 'decoupled')
+    export_exp05(daily, exp05_report, exp05_cv_pred, exp05_pred,
+                 opts.exp05_output, opts.exp05_summary, opts.exp05_diagnostics)
+    pred = exp05_pred if exp05_report['accepted'] else exp03_pred
     forecast=pd.DataFrame({'report_date':pd.date_range('2014-09-01', periods=30).strftime('%Y%m%d'),
                            'purchase':np.rint(pred[:,0]).astype('int64'), 'redeem':np.rint(pred[:,1]).astype('int64')})
     assert (forecast[['purchase','redeem']]>=0).all().all() and len(forecast)==30
@@ -354,8 +372,10 @@ def main():
     sep['baseline_redeem'] = baseline_forecast['redeem'].to_numpy()
     sep['calendar_purchase'] = calendar_forecast['purchase'].to_numpy()
     sep['calendar_redeem'] = calendar_forecast['redeem'].to_numpy()
-    sep['independent_purchase'] = forecast['purchase'].to_numpy()
-    sep['independent_redeem'] = forecast['redeem'].to_numpy()
+    sep['independent_purchase'] = np.rint(exp03_pred[:, 0]).astype('int64')
+    sep['independent_redeem'] = np.rint(exp03_pred[:, 1]).astype('int64')
+    sep['exp05_purchase'] = np.rint(exp05_pred[:, 0]).astype('int64')
+    sep['exp05_redeem'] = np.rint(exp05_pred[:, 1]).astype('int64')
     sep.to_csv(opts.calendar_september, index=False)
     with open(opts.summary, 'w', encoding='utf-8') as out:
         json.dump(summary, out, ensure_ascii=False, indent=2)
@@ -374,6 +394,24 @@ def main():
             baseline_fold['either_over30_days'], treatment_fold['either_over30_days'],
             baseline_fold['max_daily_relative_error'], treatment_fold['max_daily_relative_error']))
     print_exp03(exp03_report)
+    print('Exp-05 decoupled level/shape: accepted={}, cv_proxy {:.4f}->{:.4f}, '
+          'weighted MAPE {:.2%}->{:.2%}, >30 union {}->{}, nondegrading folds {}/4'.format(
+              exp05_report['accepted'],
+              exp05_report['before']['cv_proxy'], exp05_report['after']['cv_proxy'],
+              exp05_report['before']['cv_mape'], exp05_report['after']['cv_mape'],
+              exp05_report['old_over30_union'], exp05_report['new_over30_union'],
+              exp05_report['nondegrading_folds']))
+    for old, new, bias in zip(exp05_report['before']['folds'],
+                              exp05_report['after']['folds'],
+                              exp05_report['signed_relative_bias']):
+        print('  {}: proxy {:.2f}->{:.2f}, purchase {:.2f}->{:.2f}, '
+              'redeem {:.2f}->{:.2f}, >30 either {}->{}, '
+              'redeem signed bias {:+.2%}->{:+.2%}'.format(
+                  old['start'], old['proxy'], new['proxy'],
+                  old['purchase_proxy'], new['purchase_proxy'],
+                  old['redeem_proxy'], new['redeem_proxy'],
+                  old['either_over30_days'], new['either_over30_days'],
+                  bias['previous_redeem'], bias['redeem']))
     print('September calendar-sensitive days:')
     print(sep.loc[sep['is_holiday_break'] | sep['is_makeup_workday'] |
                   sep['is_pre_holiday_2d'], [
@@ -382,7 +420,7 @@ def main():
                       'baseline_redeem', 'calendar_redeem']].to_string(index=False))
     print('Prediction preview:')
     print(forecast.to_string(index=False))
-    print('Wrote independent-target submission, frozen calendar submission and all diagnostics to outputs')
+    print('Wrote Exp-05 candidate, guarded Exp-03, frozen baselines and diagnostics to outputs')
 
 if __name__ == '__main__':
     main()
