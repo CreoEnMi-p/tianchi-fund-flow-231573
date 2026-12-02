@@ -39,9 +39,13 @@ def evaluate(daily, exp03_cv_pred):
         }
         for i, start in enumerate(FOLDS)
     ]
+    # June and July are the historically weak folds: both must improve,
+    # including when running with a local official dataset rather than CI's mirror.
     accepted = (new['cv_proxy'] > old['cv_proxy']
                 and new['cv_mape'] < old['cv_mape']
-                and nondegrading >= 3 and new_union < old_union)
+                and nondegrading >= 3 and new_union < old_union
+                and new['folds'][1]['proxy'] > old['folds'][1]['proxy']
+                and new['folds'][2]['proxy'] > old['folds'][2]['proxy'])
     report = {
         'model': 'robust-independent-level-weekday-shape',
         'parameters': {
